@@ -135,8 +135,9 @@ def test_no_pr_paths_write_no_pr_keys() -> None:
     text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
     no_pr = {
         "preamble": text[: text.index("\n## Inputs")],
-        "push only": section(text, "3. Stop here"),
-        "failure": section(text, "6. Failure handling"),
+        "changelog": section(text, "2. Changelog"),
+        "push only": section(text, "4. Stop here"),
+        "failure": section(text, "7. Failure handling"),
     }
     for name, body in no_pr.items():
         for key in CANONICAL_PR_KEYS + GITEA_ADDITIONS:
@@ -144,7 +145,7 @@ def test_no_pr_paths_write_no_pr_keys() -> None:
 
 
 def test_build_basic_pr_block_sets_published_push_pr() -> None:
-    step7 = section(read(GITEA_ASSETS, "workflows/build-basic/publish.md"), "7. Record the result")
+    record = section(read(GITEA_ASSETS, "workflows/build-basic/publish.md"), "8. Record the result")
     for needle in (
         "gc.build.pr_url=",
         "gc.build.pr_number=",
@@ -153,7 +154,54 @@ def test_build_basic_pr_block_sets_published_push_pr() -> None:
         "gc.build.publish_action=push_pr",
         "none of the PR keys",
     ):
-        assert needle in step7, f"step 7 lacks {needle!r}"
+        assert needle in record, f"the record step lacks {needle!r}"
+
+
+def test_build_basic_steps_are_numbered_in_order() -> None:
+    text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
+    numbers = [int(n) for n in re.findall(r"^## (\d+)\. ", text, flags=re.MULTILINE)]
+    assert numbers == list(range(1, 9)), f"build-basic/publish.md steps are numbered {numbers}"
+    # Cross-references must follow the numbering: 7 is failure handling, 8 is record.
+    for reference in (
+        "workflow root metadata from step 8",
+        "A preflight failure is handled by step 7.",
+        "If push is not authorized, skip to step 8",
+    ):
+        assert reference in text, f"build-basic/publish.md lacks the reference {reference!r}"
+    assert "If push is not authorized, skip to step 8" in section(text, "2. Changelog")
+    assert "If push is not authorized, skip to step 8" in section(text, "3. Push")
+
+
+def test_build_basic_changelog_step_sits_between_preflight_and_push() -> None:
+    text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
+    preflight = text.index("\n## 1. Preflight")
+    changelog = text.index("\n## 2. Changelog")
+    push = text.index("\n## 3. Push")
+    assert preflight < changelog < push, "the changelog step must run after preflight and before the push"
+    step = section(text, "2. Changelog")
+    for needle in (
+        "push is authorized",
+        "CHANGELOG.md",
+        "## Unreleased",
+        "## [Unreleased]",
+        "...HEAD -- CHANGELOG.md",
+        "git merge-base",
+        "$HEAD_BRANCH",
+        "git diff --quiet HEAD -- CHANGELOG.md",
+        "VERSION",
+        "X.Y.Z",
+        "changelog: ",
+        "(<workflow root bead id>)",
+        "changelog_failed",
+    ):
+        assert needle in step, f"the changelog step lacks {needle!r}"
+    assert "--no-verify" not in step.replace("never `--no-verify`", "")
+
+
+def test_build_base_points_at_the_changelog_step() -> None:
+    forge = section(read(GITEA_ASSETS, "workflows/build-base/publish.md"), "Gitea forge")
+    for needle in ("CHANGELOG.md", "## Unreleased", "VERSION", "build-basic/publish.md"):
+        assert needle in forge, f"build-base/publish.md's Gitea forge section lacks {needle!r}"
 
 
 def test_build_basic_shadow_keeps_the_noop_contract() -> None:

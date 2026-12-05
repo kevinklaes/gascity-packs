@@ -32,7 +32,7 @@ gc bd update "$CLAIMED_BEAD_ID" \
 gc bd close "$CLAIMED_BEAD_ID" --reason 'Publishing disabled; build-basic result approved.'
 ```
 
-For that disabled case, also record the workflow root metadata from step 7
+For that disabled case, also record the workflow root metadata from step 8
 with `gc.build.publish_status=noop`, `gc.build.publish_action=noop` and a reason
 such as `push=false_open_pr=false`. Do not read the token file and do not call
 the Gitea API.
@@ -90,10 +90,92 @@ Run these from the head branch's worktree before pushing.
   test -s "$TOKEN_FILE"
   ```
 
-A preflight failure is handled by step 6. A missing token is
+A preflight failure is handled by step 7. A missing token is
 `gc.failure_class=token_missing`.
 
-## 2. Push (if push is authorized)
+## 2. Changelog bullet (if push is authorized)
+
+Run this only when push is authorized, after preflight passes, from the head
+branch's worktree with `$HEAD_BRANCH` checked out (after the Inputs rule above
+has created `build/<workflow-root-id>` for a detached worktree), so the commit
+lands on `$HEAD_BRANCH`. If push is not authorized, skip to step 8 with `noop`
+or the disabled reason; this step makes no commit then.
+
+1. **Skip silently** when the worktree root has no `CHANGELOG.md`, or the file
+   has no line that is exactly `## Unreleased` or `## [Unreleased]` (trailing
+   whitespace ignored). Skipping makes no commit, adds nothing to the close
+   reason or the publish result, and sets no metadata. Never create the file
+   or the section.
+2. **Require a clean file.** `CHANGELOG.md` must have no uncommitted changes:
+
+   ```bash
+   git diff --quiet HEAD -- CHANGELOG.md
+   ```
+
+   If it has some, do not commit someone else's edit under this step's
+   message: this is a failure, handled by step 7 with
+   `gc.failure_class=changelog_failed`.
+3. **Resolve the base and the id.** Take `ROOT_ID` from this step's
+   `gc.root_bead_id`. Fetch the base branch, then resolve the base ref:
+
+   ```bash
+   if [ -n "$BASE_BRANCH" ]; then
+     git fetch origin "$BASE_BRANCH"
+     BASE_REF="origin/$BASE_BRANCH"
+   else
+     BASE_REF=origin/HEAD
+   fi
+   git rev-parse --verify --quiet "$BASE_REF^{commit}" >/dev/null
+   ```
+
+   These two cases differ. A failing `git fetch` fails the publish: it is
+   handled by step 7 with `gc.failure_class=changelog_failed`, before anything
+   is pushed. A `BASE_REF` that does not resolve (the `rev-parse` above fails)
+   is not a failure: skip the rest of this step, make no commit, and write one
+   line in the publish result artifact (step 8) saying the changelog step was
+   skipped because the base ref was unresolved.
+4. **Find the bullets the branch added.** Run
+   `git diff "$BASE_REF"...HEAD -- CHANGELOG.md`. An empty diff means the
+   branch added no bullet. Otherwise compare the Unreleased section (the lines
+   from the Unreleased heading to the next `## ` heading, including any `### `
+   subsections) of the file at the merge base,
+   `git show "$(git merge-base "$BASE_REF" HEAD):CHANGELOG.md"` (empty if the
+   file did not exist there), with the same section at `HEAD`. A bullet is a
+   line starting with `- ` or `* `, plus its indented continuation lines.
+   Bullets present at `HEAD` and not at the merge base are the added ones.
+   Edits elsewhere in the file, such as a typo fix under a release section,
+   add none.
+5. **No added bullet:** add exactly one. It is one sentence in plain words
+   saying what the change does for the repo or its users, taken from the final
+   report, ending with ` (<workflow root bead id>)`, for example
+   `- The publisher now retries a dropped push once (<workflow root bead id>)`.
+   Use the file's bullet marker (default `- `). Put it first in the Unreleased
+   section or, when the section uses `### ` subsections, first under the one
+   that fits (Added, Changed, Fixed, ...) if it exists, else first in the
+   section. The bullet follows the same rule as PR text: no host names, IPs,
+   tokens, absolute paths, bead dumps or private notes.
+6. **Added bullets without the id:** keep their wording and append
+   ` (<ROOT_ID>)` to the last line of each added bullet that does not already
+   contain `ROOT_ID`. Add no new bullet.
+7. **Commit only `CHANGELOG.md`, only when it changed**, with the worktree's
+   existing git identity and never `--no-verify`:
+
+   ```bash
+   if ! git diff --quiet -- CHANGELOG.md; then
+     git commit -m 'changelog: <short summary> (<workflow root bead id>)' -- CHANGELOG.md
+   fi
+   ```
+
+   A re-run where every added bullet already carries the id changes nothing
+   and makes no commit. A failing commit is handled by step 7 with
+   `gc.failure_class=changelog_failed`. Then continue to step 3 as usual; the
+   new commit sits on top of the builder's, so create-if-absent and
+   `--force-with-lease` work unchanged.
+8. **Releases are the owner's.** Never edit `VERSION`, never create or rename
+   a `## X.Y.Z` section or move bullets into one, and touch no line outside the
+   Unreleased section.
+
+## 3. Push (if push is authorized)
 
 Push over SSH with plain git. No token is used for the push. Use
 create-if-absent or expected-object-id update only:
@@ -102,9 +184,9 @@ create-if-absent or expected-object-id update only:
 - Existing remote branch: `git push --force-with-lease="$HEAD_BRANCH:<expected remote sha>" origin "$HEAD_BRANCH"`.
 
 Fail closed if the remote cannot enforce atomic or lease-checked semantics.
-If push is not authorized, skip to step 7 with `noop` or the disabled reason.
+If push is not authorized, skip to step 8 with `noop` or the disabled reason.
 
-## 3. Stop here when open-PR is not authorized
+## 4. Stop here when open-PR is not authorized
 
 If `open_pr` is false, stop after the push. Record
 `gc.build.publish_action=push`, `gc.build.publish_status=published`,
@@ -112,7 +194,7 @@ If `open_pr` is false, stop after the push. Record
 `open-pr` subcommand, so the token is never read. Write no PR keys on the
 workflow root.
 
-## 4. Prepare the title and body
+## 5. Prepare the title and body
 
 Create a PR only after the push succeeds and the sanitized title and body pass
 policy. Derive both from the final report: one plain-text title line, and a
@@ -124,7 +206,7 @@ BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/gitea-pr-body.XXXXXX")
 # write the sanitized body into "$BODY_FILE"
 ```
 
-## 5. Open or reuse the pull request
+## 6. Open or reuse the pull request
 
 ```bash
 python3 "$GITEA_PR" open-pr \
@@ -142,17 +224,17 @@ open PR for this head and base already existed and was reused; that is a
 success. The token is read from the token file only. Never pass it on the
 command line, never export it, and never echo it.
 
-## 6. Failure handling
+## 7. Failure handling
 
-If any step fails (preflight, push, or a nonzero exit from the script), do not
-retry through another tool. The script prints
+If any step fails (preflight, changelog, push, or a nonzero exit from the
+script), do not retry through another tool. The script prints
 `{"error": "<code>", "message": "<text>"}` on stderr. Leave any pushed branch
 in place so an operator can open the PR by hand, and record:
 
 ```bash
 gc bd update "$CLAIMED_BEAD_ID" \
   --set-metadata 'gc.outcome=fail' \
-  --set-metadata 'gc.failure_class=<error code, e.g. token_missing>' \
+  --set-metadata 'gc.failure_class=<error code, e.g. token_missing or changelog_failed>' \
   --set-metadata 'gc.failure_reason=<token-free message>' \
   --set-metadata 'gc.publish_outcome=failed' \
   --set-metadata 'gc.publish_mode=<push|push_pr>' \
@@ -165,7 +247,7 @@ and on the workflow root `gc.build.publish_status=failed`,
 `gc.build.publish_action=failed`, and the error code plus token-free message
 as `gc.build.publish_reason`. Never fall back to `gh` or GitHub.
 
-## 7. Record the result
+## 8. Record the result
 
 Write a publish result artifact under the artifact root (for example
 `<artifact root>/publish-result.md`) holding the PR URL, number, state,

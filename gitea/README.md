@@ -110,18 +110,23 @@ On an importing rig, the `build-basic` publish step (run by gascity's
 1. **Preflight.** `git remote get-url origin` works. The script is found, and
    `parse-origin` resolves the API base. When `open_pr` is on, the token file
    exists and is non-empty (`test -s`; it is never printed).
-2. **Push** over SSH with plain `git push`, create-if-absent or
+2. **Changelog.** When `push` is on and the repo's root `CHANGELOG.md` has a
+   `## Unreleased` section, it makes sure the branch adds a bullet there that
+   ends with the run's root bead id, and commits it as `changelog: ...`.
+   `VERSION` and release sections are never touched; repos without such a
+   changelog are left alone.
+3. **Push** over SSH with plain `git push`, create-if-absent or
    `--force-with-lease`. No token is used.
-3. If `open_pr` is off, it **stops** after the push. The token file is never
+4. If `open_pr` is off, it **stops** after the push. The token file is never
    read.
-4. It writes the sanitized PR body to a `mktemp` file outside the worktree.
-5. It runs `gitea_pr.py open-pr --head <branch> --base <rig default_branch>
+5. It writes the sanitized PR body to a `mktemp` file outside the worktree.
+6. It runs `gitea_pr.py open-pr --head <branch> --base <rig default_branch>
    --title ... --body-file ...`, then removes the body file. The script lists
    open PRs (paginated) and reuses one that matches head, base and repo
    (`created=false`). Otherwise it creates the PR (`created=true`). A 409 or
    422 on create is resolved by listing again, so a re-run never makes a
    duplicate.
-6. It records the result and closes the step, naming the PR URL and state.
+7. It records the result and closes the step, naming the PR URL and state.
 
 When `push` and `open_pr` are both off, the step records the same `noop`
 result gascity does, and never reads the token.

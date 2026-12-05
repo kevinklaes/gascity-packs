@@ -48,3 +48,9 @@ and `<number>` taken from the script's JSON `url` and `number`:
 - `gc.build.publish_pr_url=<url>`
 - `gc.build.publish_pr_number=<number>`
 - `gc.build.publish_forge=gitea`
+
+Before the push, when push is authorized, the publisher adds or completes a
+`## Unreleased` bullet in the repo's root `CHANGELOG.md`, ending with the
+workflow root bead id, and commits it as `changelog: <summary> (<id>)`. It
+never edits `VERSION` or creates a release section, and skips repos without
+such a changelog. `build-basic/publish.md` step 2 has the full rules.
