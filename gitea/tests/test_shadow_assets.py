@@ -248,3 +248,19 @@ def test_every_command_points_at_an_executable_wrapper() -> None:
         text = wrapper.read_text(encoding="utf-8")
         assert 'GC_PACK_DIR' in text and "assets/scripts/gitea_pr.py" in text
         assert f"gitea_pr.py\" {command.parent.name}" in text
+
+
+@pytest.mark.parametrize("rel", PR_RECORDING_SHADOWS)
+def test_release_labels_are_passed_and_label_errors_stay_published(rel: str) -> None:
+    text = read(GITEA_ASSETS, rel)
+    for needle in ("--label", "Label: `release:minor`", "label_missing", "gc.build.publish_label_error="):
+        assert needle in text, f"{rel} lacks {needle!r}"
+
+
+def test_build_basic_label_errors_are_not_step_6_failures() -> None:
+    text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
+    assert "never guess" in section(text, "4. Prepare the title and body")
+    step5 = section(text, "5. Open or reuse the pull request")
+    assert "no `--label` when step 4" in step5
+    assert "still\ncounts as published" in step5 or "still counts as published" in step5
+    assert "label errors in step 5" in section(text, "6. Failure handling")

@@ -30,8 +30,15 @@ hand-written HTTP request:
 
 ```bash
 python3 "$GITEA_PR" open-pr --head "$HEAD_BRANCH" --base "$BASE_BRANCH" \
-  --title '<sanitized title>' --body-file "$BODY_FILE"
+  --title '<sanitized title>' --body-file "$BODY_FILE" [--label '<name>' ...]
 ```
+
+Pass one `--label` for each label the final report or PR body names, such as
+the release label on a ``Label: `release:minor` `` line, and none when it names
+none. A `label_missing` or `label_failed` error means the PR exists but lacks
+the label: still record it as published (the error JSON carries `pr_url` and
+`pr_number`) and add `gc.build.publish_label_error=<code>` on the workflow
+root.
 
 `build-basic/publish.md` in this pack spells out how to locate `$GITEA_PR`
 (through `gc formula show ... --json` `search_paths`), resolve `--base` from the

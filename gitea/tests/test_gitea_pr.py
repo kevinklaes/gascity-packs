@@ -39,6 +39,11 @@ PACK_DIR = Path(__file__).resolve().parents[1]
 SCRIPT = PACK_DIR / "assets" / "scripts" / "gitea_pr.py"
 OWNER, REPO = "acme", "demo-app"
 PULLS = f"/api/v1/repos/{OWNER}/{REPO}/pulls"
+LABELS = f"/api/v1/repos/{OWNER}/{REPO}/labels"
+
+
+def issue_labels(number: int) -> str:
+    return f"/api/v1/repos/{OWNER}/{REPO}/issues/{number}/labels"
 
 
 # --------------------------------------------------------------------------
@@ -102,14 +107,28 @@ def fake_gitea(responder: Responder) -> Iterator[FakeGitea]:
         server.server_close()
 
 
-def pr_json(number: int, head: str = "feature", base: str = "main", full_name: str = f"{OWNER}/{REPO}") -> dict:
+def pr_json(
+    number: int,
+    head: str = "feature",
+    base: str = "main",
+    full_name: str = f"{OWNER}/{REPO}",
+    labels: list[dict] | None = None,
+) -> dict:
     return {
         "number": number,
         "state": "open",
         "html_url": f"http://gitea.test/{OWNER}/{REPO}/pulls/{number}",
         "head": {"ref": head, "repo_id": 1, "repo": {"full_name": full_name}},
         "base": {"ref": base, "repo_id": 1, "repo": {"full_name": f"{OWNER}/{REPO}"}},
+        "labels": labels or [],
     }
+
+
+def label_json(label_id: int, name: str) -> dict:
+    return {"id": label_id, "name": name, "color": "00aabb"}
+
+
+RELEASE_LABELS = [label_json(11, "release:major"), label_json(12, "release:minor"), label_json(13, "release:patch")]
 
 
 def scripted(lists: list[list], post: tuple[int, object] = (201, pr_json(7)), status_for_get: int = 200) -> Responder:
@@ -601,6 +620,174 @@ def test_raised_errors_never_carry_the_token(tmp_path) -> None:
 
 
 # --------------------------------------------------------------------------
+# --label: add existing repo labels to the opened or reused PR
+
+
+def labelled(
+    lists: list[list],
+    repo_labels: list[dict] = RELEASE_LABELS,
+    post: tuple[int, object] = (201, pr_json(7)),
+    add_status: int = 200,
+) -> Responder:
+    """`scripted` plus the repo label list (paged by limit/page) and the issue-labels POST."""
+    pulls = scripted(lists, post=post)
+    by_id = {label["id"]: label for label in repo_labels}
+
+    def respond(method, path, query, body):
+        if path == LABELS and method == "GET":
+            limit, page = int(query["limit"]), int(query["page"])
+            return 200, repo_labels[(page - 1) * limit : page * limit], {}
+        if path.endswith("/labels") and path.startswith(f"/api/v1/repos/{OWNER}/{REPO}/issues/") and method == "POST":
+            if add_status != 200:
+                return add_status, {"message": f"status {add_status}"}, {}
+            return 200, [by_id[i] for i in body["labels"]], {}
+        return pulls(method, path, query, body)
+
+    return respond
+
+
+def calls(fake: FakeGitea) -> list[tuple[str, str]]:
+    return [(e.method, e.path) for e in fake.log]
+
+
+def test_label_is_added_to_a_created_pr(tmp_path) -> None:
+    with fake_gitea(labelled([[]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor"))
+    assert run.code == 0, run.err
+    assert run.json["created"] is True and run.json["number"] == 7
+    assert run.json["labels"] == ["release:minor"]
+    assert calls(fake) == [("GET", PULLS), ("POST", PULLS), ("GET", LABELS), ("POST", issue_labels(7))]
+    assert fake.log[2].query == {"limit": "50", "page": "1"}
+    assert fake.log[3].body == {"labels": [12]}
+    assert_secret_kept(run, fake)
+
+
+def test_label_is_added_to_a_reused_pr(tmp_path) -> None:
+    with fake_gitea(labelled([[pr_json(5)]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:patch"))
+    assert run.code == 0, run.err
+    assert run.json["created"] is False and run.json["number"] == 5
+    assert run.json["labels"] == ["release:patch"]
+    assert calls(fake) == [("GET", PULLS), ("GET", LABELS), ("POST", issue_labels(5))]
+    assert fake.log[2].body == {"labels": [13]}
+    assert_secret_kept(run, fake)
+
+
+def test_label_already_on_the_pr_makes_no_label_calls(tmp_path) -> None:
+    reused = pr_json(5, labels=[label_json(12, "release:minor")])
+    with fake_gitea(labelled([[reused]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor"))
+    assert run.code == 0, run.err
+    assert run.json["labels"] == ["release:minor"]
+    assert calls(fake) == [("GET", PULLS)]
+    assert_secret_kept(run, fake)
+
+
+def test_only_labels_not_yet_on_the_pr_are_posted(tmp_path) -> None:
+    reused = pr_json(5, labels=[label_json(12, "release:minor")])
+    with fake_gitea(labelled([[reused]], repo_labels=RELEASE_LABELS + [label_json(20, "docs")])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor", "--label", "docs"))
+    assert run.code == 0, run.err
+    assert run.json["labels"] == ["release:minor", "docs"]
+    assert fake.log[-1].body == {"labels": [20]}
+
+
+def test_repeated_labels_are_deduplicated(tmp_path) -> None:
+    with fake_gitea(labelled([[]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor", "--label", " release:minor "))
+    assert run.code == 0, run.err
+    assert run.json["labels"] == ["release:minor"]
+    assert fake.log[-1].body == {"labels": [12]}
+
+
+def test_missing_label_fails_after_the_pr_exists(tmp_path) -> None:
+    with fake_gitea(labelled([[]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:huge"))
+    assert run.code == 2
+    assert run.out == ""
+    error = run.error
+    assert error["error"] == "label_missing"
+    assert (error["pr_number"], error["pr_url"], error["created"]) == (7, "http://gitea.test/acme/demo-app/pulls/7", True)
+    assert error["missing"] == ["release:huge"] and error["labels"] == []
+    assert "release:huge" in error["message"] and "#7" in error["message"]
+    assert calls(fake) == [("GET", PULLS), ("POST", PULLS), ("GET", LABELS)], "nothing to add, so no POST"
+    assert_secret_kept(run, fake)
+
+
+def test_missing_label_still_adds_the_ones_that_exist(tmp_path) -> None:
+    with fake_gitea(labelled([[pr_json(5)]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor", "--label", "nope"))
+    assert run.code == 2
+    assert run.error["error"] == "label_missing"
+    assert (run.error["pr_number"], run.error["created"]) == (5, False)
+    assert run.error["missing"] == ["nope"] and run.error["labels"] == ["release:minor"]
+    assert calls(fake) == [("GET", PULLS), ("GET", LABELS), ("POST", issue_labels(5))]
+    assert fake.log[-1].body == {"labels": [12]}
+    assert_secret_kept(run, fake)
+
+
+def test_label_lookup_pages_through_the_repo_labels(tmp_path) -> None:
+    page_one = [label_json(100 + i, f"area:{i}") for i in range(gitea_pr.PAGE_LIMIT)]
+    with fake_gitea(labelled([[]], repo_labels=page_one + [label_json(12, "release:minor")])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor"))
+    assert run.code == 0, run.err
+    assert run.json["labels"] == ["release:minor"]
+    label_pages = [e.query.get("page") for e in fake.log if e.path == LABELS]
+    assert label_pages == ["1", "2"]
+    assert fake.log[-1].body == {"labels": [12]}
+    assert_secret_kept(run, fake)
+
+
+def test_label_lookup_stops_after_a_full_last_page(tmp_path) -> None:
+    """Exactly one full page: the empty page two ends the listing."""
+    page_one = [label_json(100 + i, f"area:{i}") for i in range(gitea_pr.PAGE_LIMIT - 1)] + [label_json(12, "release:minor")]
+    with fake_gitea(labelled([[]], repo_labels=page_one)) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor"))
+    assert run.code == 0, run.err
+    assert [e.query.get("page") for e in fake.log if e.path == LABELS] == ["1", "2"]
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_label_api_error_is_label_failed_with_the_pr(tmp_path, status) -> None:
+    with fake_gitea(labelled([[]], add_status=status)) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor"))
+    assert run.code == 2
+    error = run.error
+    assert error["error"] == "label_failed" and error["cause"] == f"http_{status}"
+    assert (error["pr_number"], error["created"]) == (7, True)
+    assert "release:minor" in error["message"]
+    assert_secret_kept(run, fake)
+
+
+def test_label_error_echoing_the_token_is_redacted(tmp_path) -> None:
+    def respond(method, path, query, body):
+        if path == LABELS:
+            return 500, {"message": f"boom {SENTINEL}"}, {}
+        return labelled([[]])(method, path, query, body)
+
+    with fake_gitea(respond) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor"))
+    assert run.error["error"] == "label_failed"
+    assert "[REDACTED]" in run.error["message"]
+    assert_secret_kept(run, fake)
+
+
+def test_empty_label_fails_before_the_token_is_read(tmp_path) -> None:
+    with fake_gitea(labelled([[]])) as fake:
+        run = run_main(open_pr_argv(fake, tmp_path / "absent.token", "--label", "  "))
+    assert run.code == 2 and run.error == {"error": "label_empty", "message": "--label is empty after sanitizing"}
+    assert fake.log == []
+
+
+def test_no_label_flag_makes_no_label_calls(tmp_path) -> None:
+    with fake_gitea(labelled([[]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path)))
+    assert run.code == 0, run.err
+    assert run.json["labels"] == []
+    assert calls(fake) == [("GET", PULLS), ("POST", PULLS)]
+
+
+# --------------------------------------------------------------------------
 # subprocess runs through the command wrapper (E12, A5, E14)
 
 
@@ -694,4 +881,5 @@ def test_script_runs_standalone_with_help() -> None:
     result = subprocess.run([sys.executable, str(SCRIPT), "open-pr", "--help"], capture_output=True, text=True)
     assert result.returncode == 0
     assert "--token-file" in result.stdout
+    assert "--label" in result.stdout
     assert SCRIPT.stat().st_mode & stat.S_IXUSR
