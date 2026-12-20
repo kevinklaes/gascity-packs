@@ -124,6 +124,12 @@ BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/gitea-pr-body.XXXXXX")
 # write the sanitized body into "$BODY_FILE"
 ```
 
+Collect the PR's labels from the final report and the body: each release label
+on a `Label:` line (for example ``Label: `release:minor` ``, so
+`release:minor`; likewise `release:patch` or `release:major`), plus any label
+the report explicitly says to apply. Use the names exactly as written. If none
+is named, there are no labels; never guess one.
+
 ## 5. Open or reuse the pull request
 
 ```bash
@@ -131,21 +137,33 @@ python3 "$GITEA_PR" open-pr \
   --head "$HEAD_BRANCH" \
   --base "$BASE_BRANCH" \
   --title '<sanitized title>' \
-  --body-file "$BODY_FILE"
+  --body-file "$BODY_FILE" \
+  --label '<label from step 4>'   # one per label; leave the line out when step 4 found none
 STATUS=$?
 rm -f "$BODY_FILE"
 ```
 
+Pass one `--label '<name>'` per label from step 4, and no `--label` when step 4
+found none. The script adds existing repo labels by name to the PR, whether it
+created or reused it.
+
 On success it prints one JSON object: `url`, `number`, `state`, `created`,
-`head`, `base`, `api_base`, `owner`, `repo`, `forge`. `created=false` means an
-open PR for this head and base already existed and was reused; that is a
-success. The token is read from the token file only. Never pass it on the
+`labels`, `head`, `base`, `api_base`, `owner`, `repo`, `forge`. `created=false`
+means an open PR for this head and base already existed and was reused; that is
+a success.
+
+A `label_missing` or `label_failed` error comes after the PR exists: its error
+JSON also carries `pr_url`, `pr_number` and `created`. The publish still
+counts as published. Go on to step 7 with that URL and number as the PR, add
+`gc.build.publish_label_error=<code>` to the workflow root metadata, and name
+the label that wasn't applied in the close reason so an operator can add it by
+hand. Do not retry, and do not treat it as a step 6 failure. The token is read from the token file only. Never pass it on the
 command line, never export it, and never echo it.
 
 ## 6. Failure handling
 
-If any step fails (preflight, push, or a nonzero exit from the script), do not
-retry through another tool. The script prints
+If any step fails (preflight, push, or a nonzero exit from the script other
+than the label errors in step 5), do not retry through another tool. The script prints
 `{"error": "<code>", "message": "<text>"}` on stderr. Leave any pushed branch
 in place so an operator can open the PR by hand, and record:
 

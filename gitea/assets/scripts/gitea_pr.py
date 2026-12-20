@@ -9,11 +9,14 @@ Subcommands:
 
   parse-origin  Print the API base, owner and repo derived from `origin`.
                 Reads no token and makes no request.
-  open-pr       Find an open PR for head -> base, or create one. Prints the
-                PR as JSON with `created` true or false.
+  open-pr       Find an open PR for head -> base, or create one, then add
+                each `--label` to it. Prints the PR as JSON with `created`
+                true or false and the `labels` it applied.
 
 Success prints one JSON object on stdout and exits 0. Failure prints one JSON
 line, `{"error": "<code>", "message": "<text>"}`, on stderr and exits 2.
+A labelling failure (`label_missing`, `label_failed`) comes after the PR
+exists, so its error line also carries `pr_url`, `pr_number` and `created`.
 
 Configuration resolves flag, then environment, then default:
 
@@ -68,10 +71,13 @@ _SECRETS: set[str] = set()
 class GiteaError(Exception):
     """A failure with a machine-readable code and a token-free message."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, extra: Mapping[str, Any] | None = None) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+        # Token-free fields added to the error line, e.g. the PR a label
+        # failure left behind.
+        self.extra = dict(extra or {})
 
 
 def redact(text: str) -> str:
@@ -405,6 +411,28 @@ class GiteaClient:
         return pr
 
 
+    def list_labels(self, owner: str, repo: str) -> list[dict]:
+        """Every label defined on the repo, paging until a short page."""
+        path = self.repo_path(owner, repo, "/labels")
+        labels: list[dict] = []
+        for page in range(1, MAX_PAGES + 1):
+            items = self.call("GET", path, {"limit": PAGE_LIMIT, "page": page})
+            if not isinstance(items, list):
+                raise GiteaError("api_error", f"GET {path}: expected a JSON list")
+            labels.extend(item for item in items if isinstance(item, dict))
+            if len(items) < PAGE_LIMIT:
+                return labels
+        raise GiteaError("api_error", f"GET {path}: more than {MAX_PAGES} pages of labels")
+
+    def add_labels(self, owner: str, repo: str, number: int, label_ids: Sequence[int]) -> Any:
+        """Add labels to a PR (its issue). Gitea keeps labels already present."""
+        return self.call(
+            "POST",
+            self.repo_path(owner, repo, f"/issues/{int(number)}/labels"),
+            body={"labels": list(label_ids)},
+        )
+
+
 def _error_detail(exc: urllib.error.HTTPError) -> str:
     detail = exc.reason if isinstance(exc.reason, str) else ""
     try:
@@ -457,12 +485,88 @@ def read_body(path: str | None) -> str:
         raise GiteaError("body_unreadable", f"--body-file {path} cannot be read ({type(exc).__name__})") from None
 
 
-def pr_result(pr: Mapping[str, Any], created: bool, head: str, base: str, api_base: str, origin: Origin) -> dict:
+def sanitize_labels(raw: Sequence[str] | None) -> list[str]:
+    """Label names, stripped and de-duplicated in order. Checked before the token is read."""
+    labels: list[str] = []
+    for name in raw or ():
+        name = " ".join(name.split())
+        if not name:
+            raise GiteaError("label_empty", "--label is empty after sanitizing")
+        if name not in labels:
+            labels.append(name)
+    return labels
+
+
+def _label_names(items: Any) -> set[str]:
+    if not isinstance(items, list):
+        return set()
+    return {item["name"] for item in items if isinstance(item, dict) and isinstance(item.get("name"), str)}
+
+
+def apply_labels(client: GiteaClient, origin: Origin, pr: Mapping[str, Any], created: bool, wanted: Sequence[str]) -> list[str]:
+    """Put every `wanted` label on the PR; return them.
+
+    Runs after the PR exists, so every failure carries the PR's url and number
+    for an operator to label by hand. Labels the repo does have are still
+    added when another is missing.
+    """
+    if not wanted:
+        return []
+    url = pr.get("html_url") or pr.get("url")
+    number = pr.get("number")
+    where = f"PR #{number} ({url})"
+    extra = {"pr_url": url, "pr_number": number, "created": created}
+    if not isinstance(number, int):
+        raise GiteaError("label_failed", f"{where} has no PR number to label", extra)
+
+    present = _label_names(pr.get("labels"))
+    to_add = [name for name in wanted if name not in present]
+    if not to_add:
+        return list(wanted)
+
+    try:
+        ids_by_name: dict[str, int] = {}
+        for label in client.list_labels(origin.owner, origin.repo):
+            name, label_id = label.get("name"), label.get("id")
+            if isinstance(name, str) and isinstance(label_id, int):
+                ids_by_name.setdefault(name, label_id)
+        missing = [name for name in to_add if name not in ids_by_name]
+        found = [ids_by_name[name] for name in to_add if name in ids_by_name]
+        if found:
+            client.add_labels(origin.owner, origin.repo, number, found)
+    except GiteaError as exc:
+        raise GiteaError(
+            "label_failed",
+            f"{where} is open but labelling it failed ({exc.code}: {exc.message}); add {', '.join(to_add)} by hand",
+            {**extra, "cause": exc.code},
+        ) from None
+
+    if missing:
+        applied = [name for name in wanted if name not in missing]
+        raise GiteaError(
+            "label_missing",
+            f"{where} is open but {origin.full_name} has no label named {', '.join(repr(n) for n in missing)}; "
+            "create it or add the right label by hand",
+            {**extra, "missing": missing, "labels": applied},
+        )
+    return list(wanted)
+
+
+def pr_result(
+    pr: Mapping[str, Any],
+    created: bool,
+    head: str,
+    base: str,
+    api_base: str,
+    origin: Origin,
+    labels: Sequence[str] = (),
+) -> dict:
     return {
         "url": pr.get("html_url") or pr.get("url"),
         "number": pr.get("number"),
         "state": pr.get("state"),
         "created": created,
+        "labels": list(labels),
         "head": head,
         "base": base,
         "api_base": api_base,
@@ -499,24 +603,32 @@ def cmd_open_pr(
     head = resolve_head(args.head, base, args.cwd, git)
     title = sanitize_title(args.title)
     body = read_body(args.body_file)
+    labels = sanitize_labels(args.label)
 
     # The only place the token is read, after every token-free check passed.
     token = read_token(resolve_token_path(args.token_file, env), warn)
     client = GiteaClient(api_base, token, opener=opener, timeout=args.timeout)
 
+    pr, created = _find_or_create(client, origin, head, base, title, body)
+    applied = apply_labels(client, origin, pr, created, labels)
+    return pr_result(pr, created, head, base, api_base, origin, applied)
+
+
+def _find_or_create(
+    client: GiteaClient, origin: Origin, head: str, base: str, title: str, body: str
+) -> tuple[dict, bool]:
     existing = client.find_open_pr(origin.owner, origin.repo, head, base)
     if existing is not None:
-        return pr_result(existing, False, head, base, api_base, origin)
+        return existing, False
     try:
-        created = client.create_pr(origin.owner, origin.repo, head, base, title, body)
+        return client.create_pr(origin.owner, origin.repo, head, base, title, body), True
     except GiteaError as exc:
         if exc.code not in ("http_409", "http_422"):
             raise
         raced = client.find_open_pr(origin.owner, origin.repo, head, base)
         if raced is None:
             raise
-        return pr_result(raced, False, head, base, api_base, origin)
-    return pr_result(created, True, head, base, api_base, origin)
+        return raced, False
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -540,13 +652,21 @@ def build_parser() -> argparse.ArgumentParser:
     open_pr.add_argument("--base", help="base branch; pass the rig default_branch (fallback: origin/HEAD)")
     open_pr.add_argument("--title", required=True, help="PR title; whitespace is collapsed, capped at 255 chars")
     open_pr.add_argument("--body-file", help="file holding the PR body")
+    open_pr.add_argument(
+        "--label",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="existing repo label to add to the PR, by name (repeatable)",
+    )
     open_pr.add_argument("--token-file", help=f"token file (default: ${TOKEN_FILE_ENV}, else {DEFAULT_TOKEN_PATH})")
     open_pr.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="per-request timeout in seconds")
     return parser
 
 
-def _emit_error(code: str, message: str, stderr) -> int:
-    stderr.write(json.dumps({"error": code, "message": redact(message)}) + "\n")
+def _emit_error(code: str, message: str, stderr, extra: Mapping[str, Any] | None = None) -> int:
+    line = {**(extra or {}), "error": code, "message": redact(message)}
+    stderr.write(redact(json.dumps(line, sort_keys=True)) + "\n")
     return EXIT_ERROR
 
 
@@ -577,7 +697,7 @@ def main(
         else:
             result = cmd_open_pr(args, env, git, warn, opener)
     except GiteaError as exc:
-        return _emit_error(exc.code, exc.message, stderr)
+        return _emit_error(exc.code, exc.message, stderr, exc.extra)
     except Exception as exc:  # noqa: BLE001 -- never print a raw traceback
         if env.get(DEBUG_ENV) == "1":
             import traceback
