@@ -138,7 +138,7 @@ python3 "$GITEA_PR" open-pr \
   --base "$BASE_BRANCH" \
   --title '<sanitized title>' \
   --body-file "$BODY_FILE" \
-  --label 'release:minor'
+  --label '<label from step 4>'   # one per label; leave the line out when step 4 found none
 STATUS=$?
 rm -f "$BODY_FILE"
 ```
