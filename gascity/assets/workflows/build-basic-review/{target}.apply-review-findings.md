@@ -3,8 +3,9 @@ Apply build-basic starter review findings.
 Use implementation target {{implementation_target}} for any code changes. Read
 the starter review synthesis. If all three review lanes approve, write a no-op
 review summary. If required fixes or missing evidence remain, make the smallest
-focused changes, run the relevant proof commands, and write the review-fix
-summary under the build artifact root.
+focused changes, run once only the tests that cover what the fix changed
+(never the whole suite: where CI runs on the pull request, its result is
+the proof), and write the review-fix summary under the build artifact root.
 
 Apply fixes to the implementation source anchor/worktree named in the review
 context, not to the launcher rig root. An unchanged root checkout is not itself

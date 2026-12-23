@@ -34,8 +34,9 @@ gc bd close "$CLAIMED_BEAD_ID" --reason 'Publishing disabled; build-basic result
 
 For that disabled case, also record the workflow root metadata from step 7
 with `gc.build.publish_status=noop`, `gc.build.publish_action=noop` and a reason
-such as `push=false_open_pr=false`. Do not read the token file and do not call
-the Gitea API.
+such as `push=false_open_pr=false`, plus `gc.build.merge_status=skipped:no_pr`
+(no PR, so build-basic's CI gate and merge have nothing to do). Do not read the
+token file and do not call the Gitea API.
 
 ## Inputs
 
@@ -110,7 +111,7 @@ If `open_pr` is false, stop after the push. Record
 `gc.build.publish_action=push`, `gc.build.publish_status=published`,
 `gc.publish_outcome=pushed` and `gc.publish_mode=push`. Do not run the script's
 `open-pr` subcommand, so the token is never read. Write no PR keys on the
-workflow root.
+workflow root; record `gc.build.merge_status=skipped:no_pr` there instead.
 
 ## 4. Prepare the title and body
 
@@ -124,6 +125,12 @@ BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/gitea-pr-body.XXXXXX")
 # write the sanitized body into "$BODY_FILE"
 ```
 
+Collect the PR's labels from the final report and the body: each release label
+on a `Label:` line (for example ``Label: `release:minor` ``, so
+`release:minor`; likewise `release:patch` or `release:major`), plus any label
+the report explicitly says to apply. Use the names exactly as written. If none
+is named, there are no labels; never guess one.
+
 ## 5. Open or reuse the pull request
 
 ```bash
@@ -131,21 +138,33 @@ python3 "$GITEA_PR" open-pr \
   --head "$HEAD_BRANCH" \
   --base "$BASE_BRANCH" \
   --title '<sanitized title>' \
-  --body-file "$BODY_FILE"
+  --body-file "$BODY_FILE" \
+  --label '<label from step 4>'   # one per label; leave the line out when step 4 found none
 STATUS=$?
 rm -f "$BODY_FILE"
 ```
 
+Pass one `--label '<name>'` per label from step 4, and no `--label` when step 4
+found none. The script adds existing repo labels by name to the PR, whether it
+created or reused it.
+
 On success it prints one JSON object: `url`, `number`, `state`, `created`,
-`head`, `base`, `api_base`, `owner`, `repo`, `forge`. `created=false` means an
-open PR for this head and base already existed and was reused; that is a
-success. The token is read from the token file only. Never pass it on the
+`labels`, `head`, `base`, `api_base`, `owner`, `repo`, `forge`. `created=false`
+means an open PR for this head and base already existed and was reused; that is
+a success.
+
+A `label_missing` or `label_failed` error comes after the PR exists: its error
+JSON also carries `pr_url`, `pr_number` and `created`. The publish still
+counts as published. Go on to step 7 with that URL and number as the PR, add
+`gc.build.publish_label_error=<code>` to the workflow root metadata, and name
+the label that wasn't applied in the close reason so an operator can add it by
+hand. Do not retry, and do not treat it as a step 6 failure. The token is read from the token file only. Never pass it on the
 command line, never export it, and never echo it.
 
 ## 6. Failure handling
 
-If any step fails (preflight, push, or a nonzero exit from the script), do not
-retry through another tool. The script prints
+If any step fails (preflight, push, or a nonzero exit from the script other
+than the label errors in step 5), do not retry through another tool. The script prints
 `{"error": "<code>", "message": "<text>"}` on stderr. Leave any pushed branch
 in place so an operator can open the PR by hand, and record:
 
@@ -162,8 +181,9 @@ gc bd update "$CLAIMED_BEAD_ID" \
 ```
 
 and on the workflow root `gc.build.publish_status=failed`,
-`gc.build.publish_action=failed`, and the error code plus token-free message
-as `gc.build.publish_reason`. Never fall back to `gh` or GitHub.
+`gc.build.publish_action=failed`, `gc.build.merge_status=skipped:no_pr`, and
+the error code plus token-free message as `gc.build.publish_reason`. Never fall
+back to `gh` or GitHub.
 
 ## 7. Record the result
 
@@ -202,6 +222,13 @@ these, with `gc.build.publish_status=published` and
 - `gc.build.publish_pr_url=<url from the script>` (gitea pack addition)
 - `gc.build.publish_pr_number=<number from the script>` (gitea pack addition)
 - `gc.build.publish_forge=gitea` (gitea pack addition)
+- `gc.build.pr_head_branch=<head branch>` and
+  `gc.build.pr_head_worktree=<absolute path of the head branch's worktree>`
+  (build-basic's CI fix rounds push there)
+- `gc.build.publish_api_base=<api_base>`, `gc.build.publish_owner=<owner>` and
+  `gc.build.publish_repo=<repo>`, from the script's JSON (build-basic's CI gate
+  reads the PR's statuses there; its merge checks the checkout's origin still
+  names this repo)
 
 For example, with the root id from this step's `gc.root_bead_id`:
 
@@ -212,11 +239,17 @@ gc bd update "<workflow-root-id>" \
   --set-metadata 'gc.build.publish_pr_url=<url>' \
   --set-metadata 'gc.build.publish_pr_number=<number>' \
   --set-metadata 'gc.build.publish_forge=gitea' \
+  --set-metadata 'gc.build.pr_head_branch=<head branch>' \
+  --set-metadata 'gc.build.pr_head_worktree=<worktree path>' \
+  --set-metadata 'gc.build.publish_api_base=<api_base>' \
+  --set-metadata 'gc.build.publish_owner=<owner>' \
+  --set-metadata 'gc.build.publish_repo=<repo>' \
   --set-metadata 'gc.build.publish_status=published' \
   --set-metadata 'gc.build.publish_action=push_pr'
 ```
 
-Push-only, no-op and failed publishes write none of the PR keys.
+Push-only, no-op and failed publishes write none of the PR keys; they record
+`gc.build.merge_status=skipped:no_pr` instead.
 
 The final report's publish fields use the same names as the gascity flow. When
 a PR was opened or reused, close with its URL and state:

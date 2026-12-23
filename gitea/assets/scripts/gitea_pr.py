@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find or create a Gitea pull request for a pushed branch.
+"""Find, create, read and merge Gitea pull requests.
 
 This is the API half of the gitea pack's publish flow. The publish prompts
 push over SSH with plain git, then run `gc gitea open-pr`, which execs this
@@ -9,11 +9,27 @@ Subcommands:
 
   parse-origin  Print the API base, owner and repo derived from `origin`.
                 Reads no token and makes no request.
-  open-pr       Find an open PR for head -> base, or create one. Prints the
-                PR as JSON with `created` true or false.
+  open-pr       Find an open PR for head -> base, or create one, then add
+                each `--label` to it. Prints the PR as JSON with `created`
+                true or false and the `labels` it applied.
+  pr-status     Read one PR: state (open, closed, merged), head sha and ref.
+  ci-status     Read one PR's head sha and that commit's statuses, mapped to
+                pending / pass / fail per context. Read-only.
+  ci-log-tail   Best effort: the tail of an Actions job log named by a status
+                target URL on the same host. Read-only.
+  merge         Squash-merge one PR and delete its branch, pinned to a head
+                sha. Its API base comes only from origin and
+                GC_GITEA_BASE_URL, never from a flag.
+
+pr-status, ci-status and ci-log-tail take an explicit --api-base, --owner and
+--repo, because build-basic's CI gate runs them with no checkout. merge takes
+the origin flags open-pr takes, so the Write token only ever goes to the
+server the checkout's origin names.
 
 Success prints one JSON object on stdout and exits 0. Failure prints one JSON
 line, `{"error": "<code>", "message": "<text>"}`, on stderr and exits 2.
+A labelling failure (`label_missing`, `label_failed`) comes after the PR
+exists, so its error line also carries `pr_url`, `pr_number` and `created`.
 
 Configuration resolves flag, then environment, then default:
 
@@ -58,6 +74,18 @@ TITLE_MAX = 255
 MESSAGE_MAX = 300
 DEFAULT_TIMEOUT = 30.0
 REDACTED = "[REDACTED]"
+LOG_TAIL_LINES = 80
+LOG_TAIL_BYTES = 8 * 1024
+
+# Per-context commit status -> gate state. Anything else fails closed.
+STATUS_STATES = {
+    "pending": "pending",
+    "success": "pass",
+    "warning": "pass",
+    "skipped": "pass",
+    "failure": "fail",
+    "error": "fail",
+}
 
 EXIT_ERROR = 2
 
@@ -68,10 +96,13 @@ _SECRETS: set[str] = set()
 class GiteaError(Exception):
     """A failure with a machine-readable code and a token-free message."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, extra: Mapping[str, Any] | None = None) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+        # Token-free fields added to the error line, e.g. the PR a label
+        # failure left behind.
+        self.extra = dict(extra or {})
 
 
 def redact(text: str) -> str:
@@ -355,17 +386,17 @@ class GiteaClient:
             headers["Content-Type"] = "application/json"
         return urllib.request.Request(url, data=data, headers=headers, method=method)
 
-    def call(
+    def call_raw(
         self,
         method: str,
         path: str,
         query: Mapping[str, Any] | None = None,
         body: Mapping[str, Any] | None = None,
-    ) -> Any:
+    ) -> bytes:
         request = self.build_request(method, path, query, body)
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
-                payload = response.read()
+                return response.read()
         except urllib.error.HTTPError as exc:
             raise GiteaError(f"http_{exc.code}", f"{method} {path}: {_error_detail(exc)}") from None
         except urllib.error.URLError as exc:
@@ -373,6 +404,15 @@ class GiteaClient:
             raise GiteaError("api_error", f"{method} {path}: cannot reach {self.api_base} ({reason})") from None
         except (OSError, ValueError) as exc:
             raise GiteaError("api_error", f"{method} {path}: {type(exc).__name__}") from None
+
+    def call(
+        self,
+        method: str,
+        path: str,
+        query: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | None = None,
+    ) -> Any:
+        payload = self.call_raw(method, path, query, body)
         if not payload:
             return None
         try:
@@ -403,6 +443,60 @@ class GiteaClient:
         if not isinstance(pr, dict):
             raise GiteaError("api_error", "POST pulls: expected a JSON object")
         return pr
+
+    def get_pr(self, owner: str, repo: str, number: int) -> dict:
+        pr = self.call("GET", self.repo_path(owner, repo, f"/pulls/{number}"))
+        if not isinstance(pr, dict):
+            raise GiteaError("api_error", f"GET pulls/{number}: expected a JSON object")
+        return pr
+
+    def commit_statuses(self, owner: str, repo: str, sha: str) -> tuple[str, list]:
+        """The combined state and every per-context status, paging past 50."""
+        path = self.repo_path(owner, repo, f"/commits/{urllib.parse.quote(sha, safe='')}/status")
+        statuses: list = []
+        combined = ""
+        for page in range(1, MAX_PAGES + 1):
+            data = self.call("GET", path, {"page": page, "limit": PAGE_LIMIT})
+            if not isinstance(data, dict):
+                raise GiteaError("api_error", f"GET {path}: expected a JSON object")
+            combined = combined or str(data.get("state") or "")
+            items = data.get("statuses") or []
+            if not isinstance(items, list):
+                raise GiteaError("api_error", f"GET {path}: statuses is not a list")
+            statuses.extend(items)
+            total = data.get("total_count")
+            if len(items) < PAGE_LIMIT or (isinstance(total, int) and len(statuses) >= total):
+                return combined, statuses
+        raise GiteaError("api_error", f"GET {path}: more than {MAX_PAGES} pages of statuses")
+
+    def merge_pr(self, owner: str, repo: str, number: int, head_sha: str) -> None:
+        self.call(
+            "POST",
+            self.repo_path(owner, repo, f"/pulls/{number}/merge"),
+            body={"Do": "squash", "delete_branch_after_merge": True, "head_commit_id": head_sha},
+        )
+
+
+    def list_labels(self, owner: str, repo: str) -> list[dict]:
+        """Every label defined on the repo, paging until a short page."""
+        path = self.repo_path(owner, repo, "/labels")
+        labels: list[dict] = []
+        for page in range(1, MAX_PAGES + 1):
+            items = self.call("GET", path, {"limit": PAGE_LIMIT, "page": page})
+            if not isinstance(items, list):
+                raise GiteaError("api_error", f"GET {path}: expected a JSON list")
+            labels.extend(item for item in items if isinstance(item, dict))
+            if len(items) < PAGE_LIMIT:
+                return labels
+        raise GiteaError("api_error", f"GET {path}: more than {MAX_PAGES} pages of labels")
+
+    def add_labels(self, owner: str, repo: str, number: int, label_ids: Sequence[int]) -> Any:
+        """Add labels to a PR (its issue). Gitea keeps labels already present."""
+        return self.call(
+            "POST",
+            self.repo_path(owner, repo, f"/issues/{int(number)}/labels"),
+            body={"labels": list(label_ids)},
+        )
 
 
 def _error_detail(exc: urllib.error.HTTPError) -> str:
@@ -457,12 +551,88 @@ def read_body(path: str | None) -> str:
         raise GiteaError("body_unreadable", f"--body-file {path} cannot be read ({type(exc).__name__})") from None
 
 
-def pr_result(pr: Mapping[str, Any], created: bool, head: str, base: str, api_base: str, origin: Origin) -> dict:
+def sanitize_labels(raw: Sequence[str] | None) -> list[str]:
+    """Label names, stripped and de-duplicated in order. Checked before the token is read."""
+    labels: list[str] = []
+    for name in raw or ():
+        name = " ".join(name.split())
+        if not name:
+            raise GiteaError("label_empty", "--label is empty after sanitizing")
+        if name not in labels:
+            labels.append(name)
+    return labels
+
+
+def _label_names(items: Any) -> set[str]:
+    if not isinstance(items, list):
+        return set()
+    return {item["name"] for item in items if isinstance(item, dict) and isinstance(item.get("name"), str)}
+
+
+def apply_labels(client: GiteaClient, origin: Origin, pr: Mapping[str, Any], created: bool, wanted: Sequence[str]) -> list[str]:
+    """Put every `wanted` label on the PR; return them.
+
+    Runs after the PR exists, so every failure carries the PR's url and number
+    for an operator to label by hand. Labels the repo does have are still
+    added when another is missing.
+    """
+    if not wanted:
+        return []
+    url = pr.get("html_url") or pr.get("url")
+    number = pr.get("number")
+    where = f"PR #{number} ({url})"
+    extra = {"pr_url": url, "pr_number": number, "created": created}
+    if not isinstance(number, int):
+        raise GiteaError("label_failed", f"{where} has no PR number to label", extra)
+
+    present = _label_names(pr.get("labels"))
+    to_add = [name for name in wanted if name not in present]
+    if not to_add:
+        return list(wanted)
+
+    try:
+        ids_by_name: dict[str, int] = {}
+        for label in client.list_labels(origin.owner, origin.repo):
+            name, label_id = label.get("name"), label.get("id")
+            if isinstance(name, str) and isinstance(label_id, int):
+                ids_by_name.setdefault(name, label_id)
+        missing = [name for name in to_add if name not in ids_by_name]
+        found = [ids_by_name[name] for name in to_add if name in ids_by_name]
+        if found:
+            client.add_labels(origin.owner, origin.repo, number, found)
+    except GiteaError as exc:
+        raise GiteaError(
+            "label_failed",
+            f"{where} is open but labelling it failed ({exc.code}: {exc.message}); add {', '.join(to_add)} by hand",
+            {**extra, "cause": exc.code},
+        ) from None
+
+    if missing:
+        applied = [name for name in wanted if name not in missing]
+        raise GiteaError(
+            "label_missing",
+            f"{where} is open but {origin.full_name} has no label named {', '.join(repr(n) for n in missing)}; "
+            "create it or add the right label by hand",
+            {**extra, "missing": missing, "labels": applied},
+        )
+    return list(wanted)
+
+
+def pr_result(
+    pr: Mapping[str, Any],
+    created: bool,
+    head: str,
+    base: str,
+    api_base: str,
+    origin: Origin,
+    labels: Sequence[str] = (),
+) -> dict:
     return {
         "url": pr.get("html_url") or pr.get("url"),
         "number": pr.get("number"),
         "state": pr.get("state"),
         "created": created,
+        "labels": list(labels),
         "head": head,
         "base": base,
         "api_base": api_base,
@@ -499,24 +669,185 @@ def cmd_open_pr(
     head = resolve_head(args.head, base, args.cwd, git)
     title = sanitize_title(args.title)
     body = read_body(args.body_file)
+    labels = sanitize_labels(args.label)
 
     # The only place the token is read, after every token-free check passed.
     token = read_token(resolve_token_path(args.token_file, env), warn)
     client = GiteaClient(api_base, token, opener=opener, timeout=args.timeout)
 
+    pr, created = _find_or_create(client, origin, head, base, title, body)
+    applied = apply_labels(client, origin, pr, created, labels)
+    return pr_result(pr, created, head, base, api_base, origin, applied)
+
+
+def _find_or_create(
+    client: GiteaClient, origin: Origin, head: str, base: str, title: str, body: str
+) -> tuple[dict, bool]:
     existing = client.find_open_pr(origin.owner, origin.repo, head, base)
     if existing is not None:
-        return pr_result(existing, False, head, base, api_base, origin)
+        return existing, False
     try:
-        created = client.create_pr(origin.owner, origin.repo, head, base, title, body)
+        return client.create_pr(origin.owner, origin.repo, head, base, title, body), True
     except GiteaError as exc:
         if exc.code not in ("http_409", "http_422"):
             raise
         raced = client.find_open_pr(origin.owner, origin.repo, head, base)
         if raced is None:
             raise
-        return pr_result(raced, False, head, base, api_base, origin)
-    return pr_result(created, True, head, base, api_base, origin)
+        return raced, False
+
+
+def pr_state(pr: Mapping[str, Any]) -> str:
+    if pr.get("merged") is True:
+        return "merged"
+    return "open" if pr.get("state") == "open" else "closed"
+
+
+def pr_status_result(pr: Mapping[str, Any]) -> dict:
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    return {
+        "number": pr.get("number"),
+        "url": pr.get("html_url") or pr.get("url"),
+        "state": pr_state(pr),
+        "merged": pr.get("merged") is True,
+        "head_sha": head.get("sha"),
+        "head_ref": head.get("ref"),
+        "forge": "gitea",
+    }
+
+
+def _read_client(args: argparse.Namespace, env: Mapping[str, str], warn, opener) -> GiteaClient:
+    api_base = _normalize_base_url(args.api_base, "--api-base")
+    token = read_token(resolve_token_path(args.token_file, env), warn)
+    return GiteaClient(api_base, token, opener=opener, timeout=args.timeout)
+
+
+def _positive(number: int, flag: str) -> int:
+    if number <= 0:
+        raise GiteaError("number_invalid", f"{flag} must be a positive integer")
+    return number
+
+
+def map_status(item: Any) -> dict:
+    item = item if isinstance(item, dict) else {}
+    raw = str(item.get("status") or item.get("state") or "").lower()
+    return {
+        "name": " ".join(str(item.get("context") or "").split()) or "(unnamed)",
+        "state": STATUS_STATES.get(raw, "fail"),
+        "status": raw,
+        "url": item.get("target_url") or "",
+        "description": " ".join(str(item.get("description") or "").split())[:MESSAGE_MAX],
+    }
+
+
+def cmd_pr_status(args, env, git, warn, opener=None) -> dict:
+    number = _positive(args.number, "--number")
+    client = _read_client(args, env, warn, opener)
+    return pr_status_result(client.get_pr(args.owner, args.repo, number))
+
+
+def cmd_ci_status(args, env, git, warn, opener=None) -> dict:
+    number = _positive(args.number, "--number")
+    client = _read_client(args, env, warn, opener)
+    status = pr_status_result(client.get_pr(args.owner, args.repo, number))
+    head_sha = status["head_sha"]
+    if not head_sha:
+        raise GiteaError("api_error", f"GET pulls/{number}: no head sha")
+    combined, statuses = client.commit_statuses(args.owner, args.repo, head_sha)
+    return {
+        "pr_state": status["state"],
+        "head_sha": head_sha,
+        "head_ref": status["head_ref"],
+        "combined_state": combined,
+        "checks": [map_status(item) for item in statuses],
+        "forge": "gitea",
+    }
+
+
+JOB_URL = re.compile(r"/actions/runs/(?P<run>\d+)/jobs/(?P<job>\d+)/?$")
+
+
+def tail_text(text: str, lines: int = LOG_TAIL_LINES, limit: int = LOG_TAIL_BYTES) -> str:
+    tail = "\n".join(text.splitlines()[-lines:])
+    data = tail.encode("utf-8")
+    if len(data) > limit:
+        tail = data[-limit:].decode("utf-8", errors="ignore")
+    return tail
+
+
+def cmd_ci_log_tail(args, env, git, warn, opener=None) -> dict:
+    api_base = _normalize_base_url(args.api_base, "--api-base")
+    try:
+        target = urllib.parse.urlsplit(args.target_url or "")
+        base = urllib.parse.urlsplit(api_base)
+        same = (target.scheme, target.netloc.lower()) == (base.scheme, base.netloc.lower())
+    except ValueError:
+        same = False
+    if not same:
+        raise GiteaError("target_url_foreign", "--target-url is not on the --api-base host; refusing to send the token there")
+    prefix = base.path.rstrip("/") + f"/{args.owner}/{args.repo}"
+    match = JOB_URL.search(target.path)
+    if not target.path.startswith(prefix + "/") or not match:
+        return {"tail": None, "reason": "not_an_actions_job_url"}
+    client = _read_client(args, env, warn, opener)
+    try:
+        jobs = client.call("GET", client.repo_path(args.owner, args.repo, f"/actions/runs/{match.group('run')}/jobs"))
+        items = jobs.get("jobs") if isinstance(jobs, dict) else None
+        index = int(match.group("job"))
+        if not isinstance(items, list) or index >= len(items) or not isinstance(items[index], dict):
+            return {"tail": None, "reason": "job_not_found"}
+        job_id = items[index].get("id")
+        raw = client.call_raw("GET", client.repo_path(args.owner, args.repo, f"/actions/jobs/{job_id}/logs"))
+    except GiteaError as exc:
+        return {"tail": None, "reason": exc.code}
+    return {"tail": redact(tail_text(raw.decode("utf-8", errors="replace"))), "reason": None}
+
+
+def cmd_merge(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    git: GitRunner,
+    warn: Callable[[str], None],
+    opener: urllib.request.OpenerDirector | None = None,
+) -> dict:
+    origin = parse_origin(resolve_origin_url(args.origin, args.cwd, git))
+    api_base = resolve_api_base(origin, args.base_url, env)
+    number = _positive(args.number, "--number")
+    head_sha = (args.head_sha or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,64}", head_sha):
+        raise GiteaError("head_sha_invalid", "--head-sha must be a hex commit sha")
+
+    # The only place the merge token is read, after every token-free check passed.
+    token = read_token(resolve_token_path(args.token_file, env), warn)
+    client = GiteaClient(api_base, token, opener=opener, timeout=args.timeout)
+    client.merge_pr(origin.owner, origin.repo, number, head_sha)
+    return {
+        "merged": True,
+        "number": number,
+        "head_sha": head_sha,
+        "api_base": api_base,
+        "owner": origin.owner,
+        "repo": origin.repo,
+        "forge": "gitea",
+    }
+
+
+# Looked up by name at call time, so tests can replace a command function.
+COMMANDS = {
+    "parse-origin": "cmd_parse_origin",
+    "open-pr": "cmd_open_pr",
+    "pr-status": "cmd_pr_status",
+    "ci-status": "cmd_ci_status",
+    "ci-log-tail": "cmd_ci_log_tail",
+    "merge": "cmd_merge",
+}
+
+
+def dispatch(args, env, git, warn, opener) -> dict:
+    command = globals()[COMMANDS[args.command]]
+    if args.command == "parse-origin":
+        return command(args, env, git, warn)
+    return command(args, env, git, warn, opener)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -540,13 +871,42 @@ def build_parser() -> argparse.ArgumentParser:
     open_pr.add_argument("--base", help="base branch; pass the rig default_branch (fallback: origin/HEAD)")
     open_pr.add_argument("--title", required=True, help="PR title; whitespace is collapsed, capped at 255 chars")
     open_pr.add_argument("--body-file", help="file holding the PR body")
+    open_pr.add_argument(
+        "--label",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="existing repo label to add to the PR, by name (repeatable)",
+    )
     open_pr.add_argument("--token-file", help=f"token file (default: ${TOKEN_FILE_ENV}, else {DEFAULT_TOKEN_PATH})")
     open_pr.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="per-request timeout in seconds")
+
+    def read_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--api-base", required=True, help="Gitea web base URL, e.g. https://gitea.example")
+        p.add_argument("--owner", required=True)
+        p.add_argument("--repo", required=True)
+        p.add_argument("--number", type=int, required=True, help="PR number")
+        p.add_argument("--token-file", help=f"token file (default: ${TOKEN_FILE_ENV}, else {DEFAULT_TOKEN_PATH})")
+        p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="per-request timeout in seconds")
+
+    read_flags(sub.add_parser("pr-status", help="read one PR's state and head; read-only"))
+    read_flags(sub.add_parser("ci-status", help="read one PR's head commit statuses; read-only"))
+    log_tail = sub.add_parser("ci-log-tail", help="best-effort tail of an Actions job log on the same host")
+    read_flags(log_tail)
+    log_tail.add_argument("--target-url", required=True, help="a status target_url on the --api-base host")
+
+    merge = sub.add_parser("merge", help="squash-merge a PR at --head-sha and delete its branch")
+    common(merge)
+    merge.add_argument("--number", type=int, required=True, help="PR number")
+    merge.add_argument("--head-sha", required=True, help="merge only if the PR head is still this sha")
+    merge.add_argument("--token-file", help=f"token file (default: ${TOKEN_FILE_ENV}, else {DEFAULT_TOKEN_PATH})")
+    merge.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="per-request timeout in seconds")
     return parser
 
 
-def _emit_error(code: str, message: str, stderr) -> int:
-    stderr.write(json.dumps({"error": code, "message": redact(message)}) + "\n")
+def _emit_error(code: str, message: str, stderr, extra: Mapping[str, Any] | None = None) -> int:
+    line = {**(extra or {}), "error": code, "message": redact(message)}
+    stderr.write(redact(json.dumps(line, sort_keys=True)) + "\n")
     return EXIT_ERROR
 
 
@@ -572,12 +932,9 @@ def main(
     except SystemExit as exc:
         return int(exc.code or 0) and EXIT_ERROR
     try:
-        if args.command == "parse-origin":
-            result = cmd_parse_origin(args, env, git, warn)
-        else:
-            result = cmd_open_pr(args, env, git, warn, opener)
+        result = dispatch(args, env, git, warn, opener)
     except GiteaError as exc:
-        return _emit_error(exc.code, exc.message, stderr)
+        return _emit_error(exc.code, exc.message, stderr, exc.extra)
     except Exception as exc:  # noqa: BLE001 -- never print a raw traceback
         if env.get(DEBUG_ENV) == "1":
             import traceback
