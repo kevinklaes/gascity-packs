@@ -12,9 +12,14 @@ worktree recorded on the source anchor, run `cd "$WORKTREE"`, and verify
 `pwd -P` equals `$WORKTREE` before any source read, source edit, test, file
 hash, `git add`, or `git commit`.
 
-Run the tests that cover the code you changed. In a repository that holds
-several packs or projects, that is the changed one's own suite plus any
-shared tests the change touches, not the repository's whole CI test command.
+Run only the tests that cover the code you changed, once. In a repository
+that holds several packs or projects, that is the changed one's own tests
+plus any shared tests the change touches. Never run the repository's whole
+test command, an end-to-end suite, or a suite that starts Docker or a
+database on this machine when the repository's CI runs it on the pull
+request: push, and CI's result on the pull request is the proof. Record as
+proof command the focused command you ran and its result. In a repository
+with no CI, run its suite once before the pull request and do not repeat it.
 
 Write or update the item summary with these schema-required body sections,
 using the exact `##` headings below in this order:
