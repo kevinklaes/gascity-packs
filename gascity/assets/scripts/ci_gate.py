@@ -159,9 +159,30 @@ def bd_show(bead_id: str) -> dict:
     return data
 
 
+def metadata_text(value: Any) -> str | None:
+    """A metadata value as the text it was set with.
+
+    `bd show --json` types what it prints: `--set-metadata gc.build.pr_number=338`
+    comes back as the number 338 and `true` as a boolean, so a value is not
+    always a string.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else repr(value)
+    return None
+
+
 def metadata(bead: Mapping[str, Any]) -> dict:
     meta = bead.get("metadata")
-    return {k: v for k, v in meta.items() if isinstance(v, str)} if isinstance(meta, dict) else {}
+    if not isinstance(meta, dict):
+        return {}
+    texts = {key: metadata_text(value) for key, value in meta.items()}
+    return {key: text for key, text in texts.items() if text is not None}
 
 
 def bd_update(bead_id: str, values: Mapping[str, str]) -> bool:

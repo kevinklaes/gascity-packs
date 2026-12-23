@@ -53,7 +53,15 @@ FAKE_GC = textwrap.dedent(
         if bead is None or state.get("fail_show"):
             sys.stderr.write("Error: no issue found matching " + args[2] + "\\n")
             sys.exit(1)
-        print(json.dumps([bead]))
+        # Like the real bd, print a value that reads as a number or a boolean typed, not as text.
+        def typed(value):
+            if isinstance(value, str) and value.isdigit() and str(int(value)) == value:
+                return int(value)
+            if value in ("true", "false"):
+                return value == "true"
+            return value
+        shown = dict(bead, metadata={k: typed(v) for k, v in bead.get("metadata", {}).items()})
+        print(json.dumps([shown]))
     elif args[:2] == ["bd", "update"] and len(args) >= 3:
         bead = state["beads"].setdefault(args[2], {"id": args[2], "metadata": {}})
         rest, values = args[3:], {}
