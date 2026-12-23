@@ -8,13 +8,21 @@ plan.
 Before evaluating proof, read `gc.build.code_review_context_path` from the
 workflow root bead and use its `## Implementation Worktrees` section as the
 authority for where commands must run. `gc.work_dir` is the launcher rig root,
-not the implementation worktree. Do not run evidence commands from the launcher
+not the implementation worktree. Do not work from the launcher
 checkout. Resolve relative command paths against the listed implementation
 worktree, run `cd "$WORKTREE"`, and verify `pwd -P` equals that worktree before
-executing proof commands. If the context is missing a usable implementation
+reading or checking anything there. If the context is missing a usable implementation
 worktree, write an iterate finding against review setup.
 
 Contract: `gc.work_dir` is the launcher rig root, not the implementation worktree.
+
+Do not run the builder's verification or proof commands again, and never a
+whole test suite: the builder ran the focused tests once, and where the
+repository's CI runs on the pull request, CI's result is the proof. Judge the
+recorded commands and their recorded output, read the code, and, once the
+pull request exists, CI's result. A command that was never run or whose
+output was not recorded is a finding for the fix lane, not something to run
+here.
 
 Write concrete findings under the build artifact root. Distinguish missing
 proof from real product defects so the fix lane can either run the missing
