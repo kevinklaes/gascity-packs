@@ -12,7 +12,10 @@ permissions:
 jobs:
   check:
     name: Check
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
+    # The full suite needs more memory than a small self-hosted slot.
+    # CI_RUNNER_BIG names a larger runner where one is set; unset, this
+    # falls back to CI_RUNNER and then the hosted default as before.
+    runs-on: ${{ vars.CI_RUNNER_BIG || vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -41,7 +44,16 @@ jobs:
         run: python3 validate_registry.py --require-git
 
       - name: Run Python pack tests
-        run: python3 -m pytest tests contributing-to-gascity/tests gascity/tests discord/tests github/tests oversight-rig/tests slack-full/tests slack-channel/tests pr-pipeline/tests profiler/tests runtime-herdr-core/tests/unit runtime-herdr-core/soak/tests gitea/tests -q
+        # One pytest process per suite: a single process across every suite
+        # grows past 3 GiB, which kills it on smaller self-hosted runners.
+        run: |
+          status=0
+          for suite in tests contributing-to-gascity/tests gascity/tests discord/tests github/tests oversight-rig/tests slack-full/tests slack-channel/tests pr-pipeline/tests profiler/tests runtime-herdr-core/tests/unit runtime-herdr-core/soak/tests gitea/tests; do
+            echo "::group::pytest $suite"
+            python3 -m pytest "$suite" -q || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
 
       - name: Lint and exercise shared role prompt composition
         run: |
@@ -83,6 +95,24 @@ jobs:
         run: |
           GC_TEST_BIN="$(go env GOPATH)/bin/gc" \
             python3 -m pytest tests/test_gastown_lint_findings.py -q
+
+      - name: Ensure ripgrep for Gastown shell tests
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            echo "rg already present: $(rg --version | head -n 1)"
+            exit 0
+          fi
+          if [ "$(id -u)" -eq 0 ]; then
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends ripgrep
+          elif command -v sudo >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ripgrep
+          else
+            echo "::error::rg is missing and cannot be installed (not root, no sudo)"
+            exit 1
+          fi
+          rg --version | head -n 1
 
       - name: Run Gastown shell tests
         run: |
@@ -135,7 +165,9 @@ jobs:
   # downloads or runs a real herdr-core. Merges gate on the aggregator below.
   runtime-herdr-core:
     name: runtime-herdr-core (Python ${{ matrix.target }})
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
+    # Each run downloads gc's whole Go module graph; CI_RUNNER_BIG names a
+    # runner with room for it where one is set (see the Check job).
+    runs-on: ${{ vars.CI_RUNNER_BIG || vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
