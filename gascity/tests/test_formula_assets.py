@@ -888,6 +888,74 @@ class FormulaAssetTests(unittest.TestCase):
             with self.subTest(city_specific=city_specific):
                 self.assertNotIn(city_specific, section)
 
+    def test_role_worker_holds_heartbeat_around_long_commands(self) -> None:
+        # A worker silent inside a long command looks stalled and is drained,
+        # which discards its work. A heartbeat hold covers the command.
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (root / "template-fragments" / "gc-role-worker.template.md").read_text(encoding="utf-8")
+        self.assertLess(text.index("## Claim"), text.index("## Long Commands"))
+        raw = text[text.index("## Long Commands") : text.index("## Close")]
+        section = " ".join(raw.split())
+
+        no_ci_line = "A builder's single suite run in a repository with no CI is also such a command."
+        for required in (
+            # Take a hold that covers the command; default and bounds.
+            "longer than about five minutes without output",
+            "(a long build, a large install or migration)",
+            "covers its expected runtime plus a margin",
+            "```bash gc runtime heartbeat --duration 30m ```",
+            "`45m`",
+            "`1m`",
+            "`12h`",
+            no_ci_line,
+            # Refresh it, then shorten it.
+            "Each call replaces the previous hold",
+            "run `gc runtime heartbeat` again before it lapses",
+            "No command releases a hold",
+            "`gc runtime heartbeat --duration 1m`",
+            # Never a keep-alive.
+            "Short commands need no hold",
+            "Never hold while idle",
+            "periodic keep-alive",
+            # A failure never blocks the work.
+            "A heartbeat failure does not block the work",
+            "run the command anyway",
+            "Never retry it in a loop",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, section)
+
+        # CI runs the tests, not the worker's machine: the no-CI line is the
+        # only mention of a suite, and no recorded-pass bookkeeping remains.
+        self.assertNotIn("suite", section.replace(no_ci_line, "").lower())
+        for removed in (
+            "recorded pass",
+            "git rev-parse HEAD",
+            "git status --porcelain",
+            "--append-notes",
+            "fresh run",
+        ):
+            with self.subTest(removed=removed):
+                self.assertNotIn(removed, section)
+
+        # Public and upstream-shaped: no deployment names, bead ids or hosts,
+        # and every bead command goes through `gc bd`.
+        self.assertNotRegex(section, r"(?<!gc )\bbd\s+(?:update|close|heartbeat|show|list)\b")
+        for city_specific in (
+            "OpenCollab",
+            "homelab",
+            "gitea",
+            "Gitea",
+            "kevinklaes",
+            "ga-737",
+            "gp-yc3j",
+            "/Users/",
+            "/home/",
+            "--city",
+        ):
+            with self.subTest(city_specific=city_specific):
+                self.assertNotIn(city_specific, section)
+
     def test_role_worker_stops_on_non_clearing_bead_errors(self) -> None:
         # A claim whose bead read can never succeed (wrong store, missing bead)
         # must end in one report or one fail-close, not an unbounded retry
