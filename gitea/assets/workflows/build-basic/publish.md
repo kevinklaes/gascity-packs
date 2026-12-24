@@ -94,13 +94,41 @@ Run these from the head branch's worktree before pushing.
 A preflight failure is handled by step 7. A missing token is
 `gc.failure_class=token_missing`.
 
-## 2. Changelog bullet (if push is authorized)
+## 2. Changelog (if push is authorized)
 
 Run this only when push is authorized, after preflight passes, from the head
 branch's worktree with `$HEAD_BRANCH` checked out (after the Inputs rule above
 has created `build/<workflow-root-id>` for a detached worktree), so the commit
 lands on `$HEAD_BRANCH`. If push is not authorized, skip to step 8 with `noop`
 or the disabled reason; this step makes no commit then.
+
+**First decide how this repo releases**, before any other check, fetch or edit
+in this step. Read every `*.yml` and `*.yaml` file directly inside
+`.github/workflows/`, `.forgejo/workflows/` and `.gitea/workflows/` of this
+worktree; a folder that doesn't exist counts as empty. A *call* is a job's
+`uses:` value whose workflow file name is one of those below, whatever the
+owner, the path before it or the `@ref` after it. A commented-out line, a
+`run:` script, a name or any other mention is not a call. The first row that
+matches is the style:
+
+| Order | The workflow files call | Style | What to do |
+| --- | --- | --- | --- |
+| 1 | `release-label-check.yml` or `release-on-merge.yml`, even if they also call `version-check.yml` | release-label | Leave `CHANGELOG.md` alone; CI writes it at merge. Step 5 puts a `## Changelog` block in the PR description. |
+| 2 | `version-check.yml`, in at least one job that leaves `require-unreleased-bullet` out or sets it to `true` (a job with `require-unreleased-bullet: false` doesn't count) | bullet | Do the numbered list below. |
+| 3 | anything else, or you can't tell | unknown | Leave `CHANGELOG.md` alone and write no block. |
+
+An `## Unreleased` heading never decides the style: release-label repos have
+one too. If a file can't be read, or `require-unreleased-bullet` is set to an
+expression instead of `true` or `false`, and no other call settles the style,
+it is unknown. When in doubt, don't touch `CHANGELOG.md`.
+
+In release-label and unknown style this step ends here: no edit, no commit, no
+failure, even if `CHANGELOG.md` has uncommitted changes. If the file has an
+`## Unreleased` or `## [Unreleased]` heading, write one line in the publish
+result artifact (step 8) naming the style and what decided it. Then continue to
+step 3.
+
+**Bullet style only:**
 
 1. **Skip silently** when the worktree root has no `CHANGELOG.md`, or the file
    has no line that is exactly `## Unreleased` or `## [Unreleased]` (trailing
@@ -212,6 +240,23 @@ on a `Label:` line (for example ``Label: `release:minor` ``, so
 `release:minor`; likewise `release:patch` or `release:major`), plus any label
 the report explicitly says to apply. Use the names exactly as written. If none
 is named, there are no labels; never guess one.
+
+In release-label style (step 2), the body must hold exactly one `## Changelog`
+section with at least one `- ` bullet, outside any HTML comment, whether or not
+the repo has a `CHANGELOG.md`:
+
+- If the final report supplies a valid section, use it as it is and add no
+  second one. If it supplies an empty one, fill it in; if it supplies several,
+  merge them into one.
+- Otherwise write the section as the last one in the body. Each bullet says in
+  plain words what the change does for the repo or its users, follows the same
+  rules as the rest of the body, and ends with ` (<workflow root bead id>)`,
+  for example
+  `- The publisher now retries a dropped push once (<workflow root bead id>)`.
+- With the label `release:none` and no section in the report, you may leave it
+  out.
+
+In bullet and unknown style, add no such section.
 
 ## 6. Open or reuse the pull request
 
