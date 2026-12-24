@@ -43,12 +43,14 @@ the bead's failure contract and close it instead of idling.
 A command that runs for minutes without output can look like a stalled
 session, and the controller may drain it and discard the work. Before any
 single command that may run longer than about five minutes without output
-(a full test suite, a long build, a large install or migration), take a
-heartbeat hold that covers its expected runtime plus a margin:
+(a long build, a large install or migration), take a heartbeat hold that
+covers its expected runtime plus a margin:
 
 ```bash
 gc runtime heartbeat --duration 30m
 ```
+
+A builder's single suite run in a repository with no CI is also such a command.
 
 The default duration is `45m`; values below `1m` or above `12h` are
 rejected. The hold applies to the current session; pass no session id.
@@ -65,23 +67,6 @@ human, or as a periodic keep-alive.
 A heartbeat failure does not block the work. Fix an out-of-range duration
 once; otherwise note the failure and run the command anyway. Never retry it
 in a loop, in the background, or with a scheduled wakeup.
-
-On a fresh or restarted session, before a full test suite, check the
-claimed bead's notes, metadata and comments (`gc bd show "$CLAIMED_BEAD_ID"`)
-for a recorded pass that names a commit sha. If `git rev-parse HEAD` starts
-with that sha and `git status --porcelain --untracked-files=no` prints
-nothing, cite the recorded pass and do not re-run the suite. Otherwise run
-it under a hold. If the claimed bead or its formula explicitly requires a
-fresh run, follow the bead and run it under a hold.
-
-When a full suite passes, record the command, the result and the full
-commit sha from `git rev-parse HEAD` on the claimed bead. Use
-`--append-notes`, never `--notes`, which replaces the existing notes:
-
-```bash
-gc bd update "$CLAIMED_BEAD_ID" \
-  --append-notes 'full suite (<command>) passed at <sha>'
-```
 
 ## Close
 

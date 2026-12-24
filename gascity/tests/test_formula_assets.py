@@ -889,38 +889,54 @@ class FormulaAssetTests(unittest.TestCase):
                 self.assertNotIn(city_specific, section)
 
     def test_role_worker_holds_heartbeat_around_long_commands(self) -> None:
-        # A worker silent inside a long command looks stalled and is drained;
-        # its restart re-runs the same suite and is drained again. A heartbeat
-        # hold covers the command, and recorded evidence for the same commit
-        # stops the re-run.
+        # A worker silent inside a long command looks stalled and is drained,
+        # which discards its work. A heartbeat hold covers the command.
         root = pathlib.Path(__file__).resolve().parents[1]
         text = (root / "template-fragments" / "gc-role-worker.template.md").read_text(encoding="utf-8")
         self.assertLess(text.index("## Claim"), text.index("## Long Commands"))
         raw = text[text.index("## Long Commands") : text.index("## Close")]
         section = " ".join(raw.split())
 
+        no_ci_line = "A builder's single suite run in a repository with no CI is also such a command."
         for required in (
-            "gc runtime heartbeat --duration 30m",  # REQ-001, fenced example
-            "```bash",
-            "`45m`",  # default and bounds
+            # Take a hold that covers the command; default and bounds.
+            "longer than about five minutes without output",
+            "(a long build, a large install or migration)",
+            "covers its expected runtime plus a margin",
+            "```bash gc runtime heartbeat --duration 30m ```",
+            "`45m`",
             "`1m`",
             "`12h`",
-            "Each call replaces the previous hold",  # REQ-002
-            "No command releases a hold",  # REQ-003
+            no_ci_line,
+            # Refresh it, then shorten it.
+            "Each call replaces the previous hold",
+            "run `gc runtime heartbeat` again before it lapses",
+            "No command releases a hold",
             "`gc runtime heartbeat --duration 1m`",
-            "A heartbeat failure does not block the work",  # REQ-004
-            "Never retry it in a loop",
-            "Never hold while idle",  # REQ-005
+            # Never a keep-alive.
+            "Short commands need no hold",
+            "Never hold while idle",
             "periodic keep-alive",
-            "recorded pass that names a commit sha",  # REQ-006
-            "`git rev-parse HEAD`",
-            "`git status --porcelain --untracked-files=no`",
-            "explicitly requires a fresh run",  # REQ-008
-            "`--append-notes`, never `--notes`",  # REQ-007
-            'gc bd update "$CLAIMED_BEAD_ID"',
+            # A failure never blocks the work.
+            "A heartbeat failure does not block the work",
+            "run the command anyway",
+            "Never retry it in a loop",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, section)
+
+        # CI runs the tests, not the worker's machine: the no-CI line is the
+        # only mention of a suite, and no recorded-pass bookkeeping remains.
+        self.assertNotIn("suite", section.replace(no_ci_line, "").lower())
+        for removed in (
+            "recorded pass",
+            "git rev-parse HEAD",
+            "git status --porcelain",
+            "--append-notes",
+            "fresh run",
+        ):
+            with self.subTest(removed=removed):
+                self.assertNotIn(removed, section)
 
         # Public and upstream-shaped: no deployment names, bead ids or hosts,
         # and every bead command goes through `gc bd`.
