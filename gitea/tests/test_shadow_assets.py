@@ -90,6 +90,11 @@ def section(text: str, heading: str) -> str:
     return text[start : end if end != -1 else len(text)]
 
 
+def flat(text: str) -> str:
+    """Collapse whitespace, so a phrase matches however its paragraph is wrapped."""
+    return " ".join(text.split())
+
+
 @pytest.mark.parametrize("rel", SHADOWED)
 def test_shadowed_path_exists_in_both_packs(rel: str) -> None:
     assert GASCITY_ASSETS.joinpath(rel).is_file(), (
@@ -135,8 +140,9 @@ def test_no_pr_paths_write_no_pr_keys() -> None:
     text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
     no_pr = {
         "preamble": text[: text.index("\n## Inputs")],
-        "push only": section(text, "3. Stop here"),
-        "failure": section(text, "6. Failure handling"),
+        "changelog": section(text, "2. Changelog"),
+        "push only": section(text, "4. Stop here"),
+        "failure": section(text, "7. Failure handling"),
     }
     for name, body in no_pr.items():
         for key in CANONICAL_PR_KEYS + GITEA_ADDITIONS:
@@ -144,7 +150,7 @@ def test_no_pr_paths_write_no_pr_keys() -> None:
 
 
 def test_build_basic_pr_block_sets_published_push_pr() -> None:
-    step7 = section(read(GITEA_ASSETS, "workflows/build-basic/publish.md"), "7. Record the result")
+    record = section(read(GITEA_ASSETS, "workflows/build-basic/publish.md"), "8. Record the result")
     for needle in (
         "gc.build.pr_url=",
         "gc.build.pr_number=",
@@ -153,7 +159,138 @@ def test_build_basic_pr_block_sets_published_push_pr() -> None:
         "gc.build.publish_action=push_pr",
         "none of the PR keys",
     ):
-        assert needle in step7, f"step 7 lacks {needle!r}"
+        assert needle in record, f"the record step lacks {needle!r}"
+
+
+def test_build_basic_steps_are_numbered_in_order() -> None:
+    text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
+    numbers = [int(n) for n in re.findall(r"^## (\d+)\. ", text, flags=re.MULTILINE)]
+    assert numbers == list(range(1, 9)), f"build-basic/publish.md steps are numbered {numbers}"
+    # Cross-references must follow the numbering: 7 is failure handling, 8 is record.
+    for reference in (
+        "workflow root metadata from step 8",
+        "A preflight failure is handled by step 7.",
+        "If push is not authorized, skip to step 8",
+    ):
+        assert reference in text, f"build-basic/publish.md lacks the reference {reference!r}"
+    assert "If push is not authorized, skip to step 8" in section(text, "2. Changelog")
+    assert "If push is not authorized, skip to step 8" in section(text, "3. Push")
+    open_pr = flat(section(text, "6. Open or reuse"))
+    assert "Go on to step 8 with that URL" in open_pr
+    assert "do not treat it as a step 7 failure" in open_pr
+
+
+def test_build_basic_changelog_step_sits_between_preflight_and_push() -> None:
+    text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
+    preflight = text.index("\n## 1. Preflight")
+    changelog = text.index("\n## 2. Changelog")
+    push = text.index("\n## 3. Push")
+    assert preflight < changelog < push, "the changelog step must run after preflight and before the push"
+    step = section(text, "2. Changelog")
+    for needle in (
+        "push is authorized",
+        "CHANGELOG.md",
+        "## Unreleased",
+        "## [Unreleased]",
+        "...HEAD -- CHANGELOG.md",
+        "git merge-base",
+        "$HEAD_BRANCH",
+        "git diff --quiet HEAD -- CHANGELOG.md",
+        "VERSION",
+        "X.Y.Z",
+        "changelog: ",
+        "(<workflow root bead id>)",
+        "changelog_failed",
+    ):
+        assert needle in step, f"the changelog step lacks {needle!r}"
+    assert "--no-verify" not in step.replace("never `--no-verify`", "")
+
+
+def test_build_basic_changelog_step_states_the_style_detection() -> None:
+    step = flat(section(read(GITEA_ASSETS, "workflows/build-basic/publish.md"), "2. Changelog"))
+    for needle in (
+        "`.github/workflows/`",
+        "`.forgejo/workflows/`",
+        "`.gitea/workflows/`",
+        "`*.yml` and `*.yaml`",
+        "`uses:`",
+        "A commented-out line",
+        "The first row that matches is the style",
+        "`require-unreleased-bullet: false` doesn't count",
+    ):
+        assert needle in step, f"the style detection lacks {needle!r}"
+
+
+def style_rows(step: str) -> list[list[str]]:
+    """The cells of the numbered rows of step 2's style table, in file order."""
+    return [
+        [cell.strip() for cell in line.strip("|").split("|")]
+        for line in step.splitlines()
+        if re.match(r"\| \d+ \|", line)
+    ]
+
+
+def test_build_basic_release_label_style_wins_and_unknown_is_the_default() -> None:
+    step = section(read(GITEA_ASSETS, "workflows/build-basic/publish.md"), "2. Changelog")
+    rows = style_rows(step)
+    assert [(row[0], row[2]) for row in rows] == [("1", "release-label"), ("2", "bullet"), ("3", "unknown")]
+    label, bullet, unknown = rows
+    assert "`release-label-check.yml` or `release-on-merge.yml`" in label[1]
+    assert "even if they also call `version-check.yml`" in label[1]
+    assert "Leave `CHANGELOG.md` alone" in label[3]
+    assert "Step 5" in label[3] and "`## Changelog`" in label[3]
+    assert bullet[1].startswith("`version-check.yml`")
+    assert "`require-unreleased-bullet: false`" in bullet[1]
+    assert "can't tell" in unknown[1]
+    assert "Leave `CHANGELOG.md` alone and write no block" in unknown[3]
+    words = flat(step)
+    assert "An `## Unreleased` heading never decides the style" in words
+    assert "When in doubt, don't touch `CHANGELOG.md`" in words
+    assert "In release-label and unknown style this step ends here: no edit, no commit, no failure" in words
+
+
+def test_build_basic_style_is_decided_before_any_changelog_check() -> None:
+    step = section(read(GITEA_ASSETS, "workflows/build-basic/publish.md"), "2. Changelog")
+    decision = step.index("**First decide how this repo releases**")
+    bullet_only = step.index("**Bullet style only:**")
+    assert decision < step.index("| 1 |") < step.index("| 3 |") < bullet_only
+    for check in ("**Skip silently**", "git diff --quiet HEAD -- CHANGELOG.md", "git fetch origin", "git commit"):
+        assert bullet_only < step.index(check), f"{check!r} must run in bullet style only, after the decision"
+
+
+def test_build_basic_changelog_block_rules_live_in_step_5() -> None:
+    text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
+    body = flat(section(text, "5. Prepare the title and body"))
+    for needle in (
+        "In release-label style (step 2), the body must hold exactly one `## Changelog` section",
+        "at least one `- ` bullet",
+        "outside any HTML comment",
+        "add no second one",
+        "ends with ` (<workflow root bead id>)`",
+        "`release:none`",
+        "In bullet and unknown style, add no such section",
+    ):
+        assert needle in body, f"step 5 lacks {needle!r}"
+    assert "exactly one `## Changelog`" not in flat(section(text, "2. Changelog"))
+
+
+def test_build_base_agrees_on_the_release_styles() -> None:
+    forge = flat(section(read(GITEA_ASSETS, "workflows/build-base/publish.md"), "Gitea forge"))
+    for needle in (
+        "`version-check`",
+        "`release-label-check`",
+        "`release-on-merge`",
+        "`## Changelog`",
+        "Otherwise it does neither",
+        "steps 2 and 5",
+    ):
+        assert needle in forge, f"build-base/publish.md's Gitea forge section lacks {needle!r}"
+
+
+def test_build_base_points_at_the_changelog_step() -> None:
+    forge = section(read(GITEA_ASSETS, "workflows/build-base/publish.md"), "Gitea forge")
+    for needle in ("CHANGELOG.md", "## Unreleased", "VERSION", "build-basic/publish.md"):
+        assert needle in forge, f"build-base/publish.md's Gitea forge section lacks {needle!r}"
 
 
 def test_build_basic_shadow_keeps_the_noop_contract() -> None:
@@ -257,13 +394,13 @@ def test_release_labels_are_passed_and_label_errors_stay_published(rel: str) -> 
         assert needle in text, f"{rel} lacks {needle!r}"
 
 
-def test_build_basic_label_errors_are_not_step_6_failures() -> None:
+def test_build_basic_label_errors_are_not_step_7_failures() -> None:
     text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
-    assert "never guess" in section(text, "4. Prepare the title and body")
-    step5 = section(text, "5. Open or reuse the pull request")
-    assert "no `--label` when step 4" in step5
-    assert "still\ncounts as published" in step5 or "still counts as published" in step5
-    assert "label errors in step 5" in section(text, "6. Failure handling")
+    assert "never guess" in section(text, "5. Prepare the title and body")
+    step6 = section(text, "6. Open or reuse the pull request")
+    assert "no `--label` when step 5" in step6
+    assert "still\ncounts as published" in step6 or "still counts as published" in step6
+    assert "label errors in step 6" in flat(section(text, "7. Failure handling"))
 
 
 # build-basic's CI gate prompts are not shadowed: all forge logic lives in
@@ -284,7 +421,7 @@ def test_ci_prompts_are_forge_neutral(rel: str) -> None:
 
 def test_build_basic_shadow_records_the_ci_gate_keys() -> None:
     text = read(GITEA_ASSETS, "workflows/build-basic/publish.md")
-    step7 = section(text, "7. Record the result")
+    step8 = section(text, "8. Record the result")
     for key in (
         "gc.build.pr_head_branch=",
         "gc.build.pr_head_worktree=",
@@ -292,10 +429,10 @@ def test_build_basic_shadow_records_the_ci_gate_keys() -> None:
         "gc.build.publish_owner=",
         "gc.build.publish_repo=",
     ):
-        assert key in step7, f"step 7 lacks {key!r}"
+        assert key in step8, f"step 8 lacks {key!r}"
     for name, body in {
         "disabled": text[: text.index("\n## Inputs")],
-        "push only": section(text, "3. Stop here"),
-        "failure": section(text, "6. Failure handling"),
+        "push only": section(text, "4. Stop here"),
+        "failure": section(text, "7. Failure handling"),
     }.items():
         assert "gc.build.merge_status=skipped:no_pr" in body, f"the {name} path does not record skipped:no_pr"

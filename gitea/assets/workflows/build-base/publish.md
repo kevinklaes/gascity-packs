@@ -55,3 +55,13 @@ and `<number>` taken from the script's JSON `url` and `number`:
 - `gc.build.publish_pr_url=<url>`
 - `gc.build.publish_pr_number=<number>`
 - `gc.build.publish_forge=gitea`
+
+Before the push, when push is authorized, the publisher decides from the repo's
+workflow files how it releases. Where they call `version-check` with its bullet
+rule on, it adds or completes a `## Unreleased` bullet in the root
+`CHANGELOG.md`, ending with the workflow root bead id, and commits it as
+`changelog: <summary> (<id>)`. Where they call `release-label-check` or
+`release-on-merge`, it leaves the file alone and puts a `## Changelog` block in
+the PR description instead. Otherwise it does neither. It never edits `VERSION`
+or creates a release section. `build-basic/publish.md` steps 2 and 5 have the
+full rules.
