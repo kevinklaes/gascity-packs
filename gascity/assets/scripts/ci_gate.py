@@ -5,18 +5,24 @@ Two subcommands, both standard-library only (Python >= 3.9):
 
   wait   The exec check of build-basic's `ci-gate` step, run by
          `checks/ci-gate.sh` inside gc's check sandbox. It waits, bounded, for
-         the PR's CI and records the verdict on the workflow root. Exit codes:
+         the PR's CI, or looks once per call (`ask_once` below), and records
+         the verdict on the workflow root. Exit codes:
            0   terminal verdict (green, none, timeout, unreadable, red at the
                round cap, no PR, PR merged or closed by someone else)
            1   red with fix rounds left: gc starts the next fix round
-           75  `gc bd` failed at startup: gc re-runs the check attempt-free
+           75  no answer: `gc bd` failed at startup, or, asking once, the
+               round's start could not be stored. gc spends an iteration of
+               this step on it, like a red round without findings
+           118 only with `ask_once`: no verdict yet. A gc that knows 118 asks
+               again later and spends no iteration; an older gc reads it as red
   merge  Run by the publisher in the `ci-merge` step. Reads the verdict,
          squash-merges when it allows, and records `gc.build.merge_status`.
          Prints one JSON line whose `outcome`, `failure_class` and
          `failure_reason` the publisher copies onto its step bead.
 
-Both print one JSON line on stdout. `wait` also prints one token-free
-summary line on stderr, which gc copies into `gc.attempt_log`.
+Both print one JSON line on stdout, except that `wait` prints nothing there
+when it exits 75 or 118. `wait` also prints one token-free summary line on
+stderr, which gc copies into `gc.attempt_log` when the call ends a round.
 
 Credentials. gc runs checks with HOME=<city root>, a narrow PATH and no rig
 override env, so the gate cannot borrow the publisher's login. It reads
@@ -30,6 +36,16 @@ the child's environment; Gitea token files are passed to `gitea_pr.py
 --token-file`. Tokens never appear in argv, output, metadata or findings.
 The merge uses the publisher's own credentials (gh's login, or the gitea
 pack's GC_GITEA_TOKEN_FILE read only by `gitea_pr.py merge`).
+
+Two optional keys in the same file change how `wait` works:
+
+  "ask_once": true                          look once per call; exit 118 when
+                                            there is no verdict, never sleep
+                                            (but for a bead store that is away)
+  "no_ci": {"github.com": ["owner/name"]}   repos without CI: `none` on the
+                                            first look, without the grace
+
+A malformed value turns off its own key only and is named in the summary line.
 """
 
 from __future__ import annotations
@@ -61,6 +77,10 @@ FINDINGS_BYTES = 32 * 1024
 NAME_MAX = 200
 SUMMARY_MAX = 1500
 EXIT_TERMINAL, EXIT_RED, EXIT_BLIND = 0, 1, 75
+# Asking once, tries of the bead lookup at startup before exit 75, and the pause between them.
+STORE_TRIES, STORE_PAUSE_SECONDS = 4, 10.0
+# "Not yet": GateNotYetExitCode in gascity internal/convergence/gate_infra.go.
+EXIT_NOT_YET = 118
 
 # Test-only knobs. gc's check sandbox never passes them.
 POLL_ENV = "GC_CI_GATE_POLL_SECONDS"
@@ -75,6 +95,7 @@ FAILING_MERGE = {
     "skipped:ci_red": "ci_red",
 }
 FALSE_WORDS = {"false", "0", "no", "off"}
+REPO_NAME = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 
 GITHUB_BUCKETS = {"pending": "pending", "pass": "pass", "skipping": "pass", "fail": "fail", "cancel": "fail"}
 GITHUB_STATES = {"OPEN": "open", "CLOSED": "closed", "MERGED": "merged"}
@@ -162,9 +183,9 @@ def bd_show(bead_id: str) -> dict:
 def metadata_text(value: Any) -> str | None:
     """A metadata value as the text it was set with.
 
-    `bd show --json` types what it prints: `--set-metadata gc.build.pr_number=338`
-    comes back as the number 338 and `true` as a boolean, so a value is not
-    always a string.
+    `gc bd show --json` types what it prints: `--set-metadata
+    gc.build.pr_number=338` comes back as the number 338 and
+    `true` as a boolean, so a value is not always a string.
     """
     if isinstance(value, str):
         return value
@@ -267,15 +288,58 @@ def city_path(env: Mapping[str, str]) -> Path:
     return Path(env.get("GC_CITY_PATH") or env.get("HOME") or ".")
 
 
-def token_file_for(host: str, env: Mapping[str, str]) -> Path:
-    """The read token file the operator configured for this API host."""
+def read_config(env: Mapping[str, str]) -> Any:
     config = city_path(env) / CONFIG_REL
     try:
-        data = json.loads(config.read_text(encoding="utf-8"))
+        return json.loads(config.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise Unreadable("config_missing") from None
     except (OSError, ValueError, UnicodeDecodeError):
         raise Unreadable("config_invalid") from None
+
+
+def declared_no_ci(value: Any) -> frozenset | None:
+    """Lower-case (host, "owner/name") pairs, or None when any part is malformed."""
+    if not isinstance(value, dict):
+        return None
+    pairs = set()
+    for host, repos in value.items():
+        if not host.strip() or not isinstance(repos, list):
+            return None
+        for repo in repos:
+            if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo):
+                return None
+            pairs.add((host.lower(), repo.lower()))
+    return frozenset(pairs)
+
+
+def gate_options(env: Mapping[str, str]) -> tuple[bool, frozenset, list[str]]:
+    """ask_once, the repos declared without CI, and notes for the summary line.
+
+    A malformed key falls back to its default; its note never holds the value.
+    A file that cannot be read is left for token_file_for to report.
+    """
+    try:
+        data = read_config(env)
+    except Unreadable:
+        data = None
+    if not isinstance(data, dict):
+        return False, frozenset(), []
+    notes = []
+    ask_once = data.get("ask_once", False)
+    if not isinstance(ask_once, bool):
+        ask_once = False
+        notes.append("ask_once_malformed")
+    no_ci = declared_no_ci(data.get("no_ci", {}))
+    if no_ci is None:
+        no_ci = frozenset()
+        notes.append("no_ci_malformed")
+    return ask_once, no_ci, notes
+
+
+def token_file_for(host: str, env: Mapping[str, str]) -> Path:
+    """The read token file the operator configured for this API host."""
+    data = read_config(env)
     files = data.get("token_files") if isinstance(data, dict) else None
     if not isinstance(files, dict):
         raise Unreadable("config_invalid")
@@ -296,8 +360,12 @@ def read_secret(path: Path) -> str:
     return token
 
 
-def locate_pack_script(name: str, rig: str, env: Mapping[str, str]) -> Path | None:
-    """Highest formula layer shipping assets/scripts/<name>, as the prompts locate it."""
+def locate_pack_script(name: str, rig: str, env: Mapping[str, str], strict: bool = False) -> Path | None:
+    """Highest formula layer shipping assets/scripts/<name>, as the prompts locate it.
+
+    None when no layer has it. A lookup that itself failed is None too, or
+    Transient with `strict`, for a caller that can look again.
+    """
     argv = ["gc", "formula", "show", "build-basic"]
     if rig:
         argv += ["--rig", rig]
@@ -305,8 +373,11 @@ def locate_pack_script(name: str, rig: str, env: Mapping[str, str]) -> Path | No
     try:
         result = run(argv, timeout=120, env=dict(env))
         layers = json.loads(result.stdout).get("search_paths") or []
+        failed = result.returncode != 0
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
-        return None
+        layers, failed = [], True
+    if strict and failed:
+        raise Transient("gitea_lookup_failed")
     for layer in reversed(layers):
         candidate = Path(str(layer)).parent / "assets" / "scripts" / name
         if candidate.is_file():
@@ -545,8 +616,10 @@ def write_findings(path: Path, snapshot: Mapping[str, Any], attempt: int, adapte
 # wait
 
 
-def summary(verdict: str, attempt: int, rounds: int, cap: int, reason: str) -> str:
+def summary(verdict: str, attempt: int, rounds: int, cap: int, reason: str, notes: Sequence[str] = ()) -> str:
     line = f"ci-gate: {verdict} attempt={attempt} rounds={rounds}/{cap}"
+    if notes:  # before the free-text reason, so the length cap cannot cut them off
+        line += f" note={','.join(notes)}"
     if reason:
         line += f" reason={reason}"
     return one_line(line, SUMMARY_MAX)
@@ -558,28 +631,47 @@ def cmd_wait(env: Mapping[str, str], out, err, sleep=time.sleep, clock=time.time
             err.write(one_line(f"ci-gate: metadata write to {root_id} failed", SUMMARY_MAX) + "\n")
         result = {"verdict": verdict, "exit": code, **{k.rsplit(".", 1)[-1]: v for k, v in values.items()}}
         out.write(json.dumps(result, sort_keys=True) + "\n")
-        err.write(summary(verdict, attempt, rounds_used, cap, reason) + "\n")
+        err.write(summary(verdict, attempt, rounds_used, cap, reason, notes) + "\n")
         return code
 
+    def not_yet(last_error: str) -> int:
+        """No verdict from this one look: write no bead, print one line."""
+        # Without a stored start every call would restart the clock and never time out.
+        line = summary("pending" if stamp_saved else "round_start_not_stored", attempt, rounds_used, cap, "", notes)
+        if last_error:
+            line += f" error={last_error}"
+        err.write(one_line(line) + "\n")
+        return EXIT_NOT_YET if stamp_saved else EXIT_BLIND
+
+    notes: list[str] = []
     bead_id = env.get("GC_BEAD_ID", "").strip()
     if not bead_id:
         err.write("ci-gate: GC_BEAD_ID is required\n")
         return EXIT_BLIND
-    try:
-        subject = bd_show(bead_id)
-        subject_meta = metadata(subject)
-        root_id = subject_meta.get("gc.root_bead_id") or bead_id
-        root_meta = metadata(bd_show(root_id)) if root_id != bead_id else subject_meta
-    except BeadError as exc:
-        err.write(one_line(f"ci-gate: {exc}", SUMMARY_MAX) + "\n")
-        return EXIT_BLIND
+    poll_s = env_float(env, POLL_ENV, POLL_SECONDS)
+    tries = 0
+    while True:
+        tries += 1
+        try:
+            subject = bd_show(bead_id)
+            subject_meta = metadata(subject)
+            root_id = subject_meta.get("gc.root_bead_id") or bead_id
+            root_meta = metadata(bd_show(root_id)) if root_id != bead_id else subject_meta
+            break
+        except BeadError as exc:
+            # Asking once makes many calls per round, and gc spends an iteration on
+            # exit 75, so a short outage of the bead store is waited out here.
+            if tries < STORE_TRIES and gate_options(env)[0]:
+                sleep(min(poll_s, STORE_PAUSE_SECONDS))
+                continue
+            err.write(one_line(f"ci-gate: {exc}", SUMMARY_MAX) + "\n")
+            return EXIT_BLIND
 
     attempt = clamp_int(env.get("GC_ITERATION") or subject_meta.get("gc.attempt"), 1, 1, 1000)
     cap = clamp_int(root_meta.get("gc.var.ci_fix_rounds"), DEFAULT_ROUNDS, 0, MAX_ROUNDS)
     minutes = clamp_int(root_meta.get("gc.var.ci_timeout_minutes"), DEFAULT_TIMEOUT_MINUTES, 1, MAX_TIMEOUT_MINUTES)
     rounds_used = attempt - 1
     timeout_s = env_float(env, TIMEOUT_ENV, minutes * 60.0)
-    poll_s = env_float(env, POLL_ENV, POLL_SECONDS)
     grace_s = env_float(env, GRACE_ENV, GRACE_SECONDS)
     pr_url = root_meta.get("gc.build.pr_url", "").strip()
 
@@ -617,22 +709,28 @@ def cmd_wait(env: Mapping[str, str], out, err, sleep=time.sleep, clock=time.time
             started = float(stamp.partition(":")[2])
         except ValueError:
             started = None
+    stamp_saved = True
     if started is None or started > now:
         started = now
-        bd_update(root_id, {"gc.build.ci_round_started": f"{attempt}:{int(started)}"})
+        stamp_saved = bd_update(root_id, {"gc.build.ci_round_started": f"{attempt}:{int(started)}"})
     deadline = started + timeout_s
 
     config_dir = tempfile.mkdtemp(prefix="ci-gate-gh-")
     try:
+        ask_once, no_ci, notes = gate_options(env)
+        adapter: Any = None
+        host = setup_error = ""
         try:
             forge = forge_of(root_meta)
             if forge == "github":
-                token = read_secret(token_file_for("github.com", env))
-                adapter: Any = GitHub(pr_url, token, env, config_dir)
+                host = "github.com"
+                token = read_secret(token_file_for(host, env))
+                adapter = GitHub(pr_url, token, env, config_dir)
             elif forge == "gitea":
                 api_base, _, _ = gitea_target(root_meta)
-                token_path = token_file_for(netloc_of(api_base), env)
-                script = locate_pack_script("gitea_pr.py", root_meta.get("gc.var.rig_name", ""), env)
+                host = netloc_of(api_base)
+                token_path = token_file_for(host, env)
+                script = locate_pack_script("gitea_pr.py", root_meta.get("gc.var.rig_name", ""), env, strict=ask_once)
                 if script is None:
                     raise Unreadable("gitea_helper_missing")
                 adapter = Gitea(root_meta, token_path, script, env)
@@ -640,11 +738,16 @@ def cmd_wait(env: Mapping[str, str], out, err, sleep=time.sleep, clock=time.time
                 raise Unreadable(f"forge_{forge}")
         except Unreadable as exc:
             return unreadable(exc.code)
+        except Transient as exc:  # only when asking once: this call's look failed
+            setup_error = exc.code
+        declared = adapter is not None and (host, f"{adapter.owner}/{adapter.repo}".lower()) in no_ci
 
         snapshot: dict = {"head_sha": "", "checks": []}
         last_error = ""
         while True:
             try:
+                if setup_error:
+                    raise Transient(setup_error)
                 snapshot = adapter.poll()
                 last_error = ""
             except Unreadable as exc:
@@ -656,6 +759,8 @@ def cmd_wait(env: Mapping[str, str], out, err, sleep=time.sleep, clock=time.time
             head = snapshot.get("head_sha", "")
             state = snapshot.get("pr_state")
             verdict = None if snapshot.get("transient") else classify(snapshot)
+            if declared and snapshot["checks"] and "no_ci_declared_but_checks_found" not in notes:
+                notes.append("no_ci_declared_but_checks_found")
             if state in ("merged", "closed"):
                 status = verdict if verdict in ("red", "green") else "none"
                 merge_status = "skipped:already_merged" if state == "merged" else "skipped:pr_closed"
@@ -689,8 +794,8 @@ def cmd_wait(env: Mapping[str, str], out, err, sleep=time.sleep, clock=time.time
             if verdict == "green":
                 return finish(EXIT_TERMINAL, "green", {**base, "gc.build.ci_status": "green", "gc.build.ci_head_sha": head,
                                                        "gc.build.ci_reason": f"green:{len(snapshot['checks'])}_checks"})
-            if verdict == "empty" and attempt == 1 and elapsed >= grace_s:
-                reason = f"no_ci_within_{int(grace_s)}s"
+            if verdict == "empty" and attempt == 1 and (declared or elapsed >= grace_s):
+                reason = "no_ci_declared" if declared else f"no_ci_within_{int(grace_s)}s"
                 return finish(EXIT_TERMINAL, "none", {**base, "gc.build.ci_status": "none", "gc.build.ci_head_sha": head,
                                                       "gc.build.ci_reason": reason}, reason)
 
@@ -702,6 +807,8 @@ def cmd_wait(env: Mapping[str, str], out, err, sleep=time.sleep, clock=time.time
                 if head:
                     values["gc.build.ci_head_sha"] = head
                 return finish(EXIT_TERMINAL, "timeout", values, reason)
+            if ask_once:
+                return not_yet(last_error)
             wait = min(poll_s, deadline - now)
             if verdict == "empty" and attempt == 1:
                 wait = min(wait, max(0.0, started + grace_s - now)) or wait

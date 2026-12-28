@@ -5,8 +5,9 @@ scrubbed environment holding only PATH, HOME=<city>, GC_HOME, GC_CITY_PATH,
 GC_BEAD_ID and GC_ITERATION, plus the gate's test-only GC_CI_GATE_* timing
 knobs. PATH holds only a temp bin dir and /usr/bin:/bin. The bin dir has:
 
-- `gc`: a fake that serves `bd show --json` and `formula show --json` from
-  `<city>/fake-gc.json` and applies every `bd update --set-metadata` to it;
+- `gc`: a fake that serves `gc bd show --json` and `gc formula show --json`
+  from `<city>/fake-gc.json` and applies every `gc bd update --set-metadata`
+  to it;
 - `gh`: a stub that replays scripted responses per subcommand from
   `<city>/gh-stub.json` and logs argv, cwd, GH_CONFIG_DIR, and whether
   GH_TOKEN matched the expected token's hash (never the value);
@@ -25,6 +26,7 @@ from pathlib import Path
 import subprocess
 import sys
 import textwrap
+import time
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -44,13 +46,17 @@ FAKE_GC = textwrap.dedent(
         state = json.load(handle)
     args = sys.argv[1:]
     state.setdefault("calls", []).append(args)
+    command = " ".join(["gc", *args[:2]])
     def save():
         with open(path, "w") as handle:
             json.dump(state, handle)
-    if args[:2] == ["bd", "show"] and len(args) >= 3:
+    if command == "gc bd show" and len(args) >= 3:
         bead = state["beads"].get(args[2])
+        failing = state.get("fail_show")
+        if failing and failing is not True:  # a number: that many lookups fail
+            state["fail_show"] = failing - 1
         save()
-        if bead is None or state.get("fail_show"):
+        if bead is None or failing:
             sys.stderr.write("Error: no issue found matching " + args[2] + "\\n")
             sys.exit(1)
         # Like the real bd, print a value that reads as a number or a boolean typed, not as text.
@@ -62,7 +68,11 @@ FAKE_GC = textwrap.dedent(
             return value
         shown = dict(bead, metadata={k: typed(v) for k, v in bead.get("metadata", {}).items()})
         print(json.dumps([shown]))
-    elif args[:2] == ["bd", "update"] and len(args) >= 3:
+    elif command == "gc bd update" and state.get("fail_update"):
+        save()
+        sys.stderr.write("Error: store unreachable\\n")
+        sys.exit(1)
+    elif command == "gc bd update" and len(args) >= 3:
         bead = state["beads"].setdefault(args[2], {"id": args[2], "metadata": {}})
         rest, values = args[3:], {}
         while rest:
@@ -77,6 +87,9 @@ FAKE_GC = textwrap.dedent(
         save()
     elif args[:2] == ["formula", "show"]:
         save()
+        if state.get("fail_formula"):
+            sys.stderr.write("Error: store unreachable\\n")
+            sys.exit(1)
         print(json.dumps({"search_paths": state.get("search_paths", [])}))
     else:
         save()
@@ -182,8 +195,21 @@ class Harness:
     def updates(self) -> list:
         return self.load().get("updates", [])
 
-    def config(self, token_files: dict[str, Path]) -> None:
-        data = {"token_files": {host: str(path) for host, path in token_files.items()}}
+    def fail(self, name: str, on: bool | int = True) -> None:
+        """Switch fail_show, fail_update or fail_formula in the fake gc.
+
+        fail_show also takes a number: that many lookups fail, then they work.
+        """
+        self.load()[name] = on
+        self.save()
+
+    def stamp(self, age: float, attempt: int = 1) -> None:
+        """Pretend this round started `age` seconds ago."""
+        self.load()
+        self.root(**{"gc.build.ci_round_started": f"{attempt}:{int(time.time() - age)}"})
+
+    def config(self, token_files: dict[str, Path], **extra) -> None:
+        data = {"token_files": {host: str(path) for host, path in token_files.items()}, **extra}
         (self.city / ".gc" / "ci-gate.json").write_text(json.dumps(data), encoding="utf-8")
 
     def token(self, name: str, value: str) -> Path:

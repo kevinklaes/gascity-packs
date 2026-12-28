@@ -297,3 +297,98 @@ def test_gitea_helper_not_on_search_paths_is_unreadable(env) -> None:
     assert gate.code == 0
     assert h.root_meta()["gc.build.ci_reason"] == "unreadable:gitea_helper_missing"
     assert fake.log == []
+
+
+# --------------------------------------------------------------------------
+# ask once and repos declared without CI. Time moves with h.stamp(...) only.
+
+LIMIT = 5400
+REAL_LIMITS = {"GC_CI_GATE_TIMEOUT_SECONDS": str(LIMIT), "GC_CI_GATE_GRACE_SECONDS": "300"}
+PENDING = (200, statuses(("test", "pending"), combined="pending"))
+SUCCESS = (200, statuses(("test", "success"), combined="success"))
+
+
+def configure(h: Harness, fake: FakeGitea, **keys) -> None:
+    """Keys for the fake server's own host:port, next to its read token."""
+    host = fake.url.split("://", 1)[1]
+    if keys.pop("declared", False):
+        keys["no_ci"] = {host: [f"{OWNER}/{REPO}"]}
+    h.config({host: h.city / "read.token"}, **keys)
+
+
+def looks(fake: FakeGitea) -> int:
+    return len([entry for entry in fake.log if entry.path == status_path(NEW_SHA)])
+
+
+def test_ask_once_pending_twice_then_green_takes_three_calls(env) -> None:
+    h, server, fake, _ = env
+    configure(h, fake, ask_once=True)
+    server.set("GET", PR, (200, pr_json()))
+    server.set("GET", status_path(NEW_SHA), PENDING, PENDING, SUCCESS)
+    results = []
+    for call in range(1, 4):
+        results.append(h.wait(**REAL_LIMITS))
+        assert looks(fake) == call, "one status request per call"
+    assert [result.code for result in results] == [118, 118, 0]
+    assert h.root_meta()["gc.build.ci_status"] == "green"
+    assert_tokens_placed(h, fake, *results)
+
+
+def test_declared_repo_without_statuses_is_none_at_once_and_merges(env) -> None:
+    h, server, fake, merge_env = env
+    configure(h, fake, declared=True)
+    server.set("GET", PR, (200, pr_json()))
+    server.set("GET", status_path(NEW_SHA), (200, statuses()))
+    server.set("POST", MERGE, (200, None))
+    gate = h.wait(**REAL_LIMITS)
+    assert gate.code == 0, gate.err
+    assert looks(fake) == 1
+    meta = h.root_meta()
+    assert (meta["gc.build.ci_status"], meta["gc.build.ci_reason"]) == ("none", "no_ci_declared")
+    merge_from = len(fake.log)
+    merged = h.merge(env=merge_env)
+    assert merged.json["merge_status"] == "merged"
+    assert len(merges(fake)) == 1
+    assert_tokens_placed(h, fake, gate, merged, merge_from=merge_from)
+
+
+def test_declared_repo_with_a_status_waits_with_the_note(env) -> None:
+    h, server, fake, _ = env
+    configure(h, fake, ask_once=True, declared=True)
+    server.set("GET", PR, (200, pr_json()))
+    server.set("GET", status_path(NEW_SHA), PENDING, SUCCESS)
+    first, second = h.wait(**REAL_LIMITS), h.wait(**REAL_LIMITS)
+    assert (first.code, second.code) == (118, 0)
+    for result in (first, second):
+        assert "note=no_ci_declared_but_checks_found" in result.err
+    assert h.root_meta()["gc.build.ci_status"] == "green"
+    assert_tokens_placed(h, fake, first, second)
+
+
+def test_ask_once_failed_helper_lookup_is_not_yet_then_timeout(env) -> None:
+    h, server, fake, _ = env
+    configure(h, fake, ask_once=True)
+    h.fail("fail_formula")
+    gate = h.wait(**REAL_LIMITS)
+    assert gate.code == 118
+    assert gate.err == "ci-gate: pending attempt=1 rounds=0/3 error=gitea_lookup_failed\n"
+    h.stamp(LIMIT + 60)
+    assert h.wait(**REAL_LIMITS).code == 0
+    assert h.root_meta()["gc.build.ci_reason"] == "timeout_after_90m last_error=gitea_lookup_failed"
+    assert fake.log == []
+
+
+def test_failed_helper_lookup_without_ask_once_is_unreadable(env) -> None:
+    h, server, fake, _ = env
+    h.fail("fail_formula")
+    assert h.wait().code == 0
+    assert h.root_meta()["gc.build.ci_reason"] == "unreadable:gitea_helper_missing"
+
+
+def test_ask_once_without_the_helper_in_any_layer_is_unreadable(env) -> None:
+    h, server, fake, _ = env
+    configure(h, fake, ask_once=True)
+    h.state["search_paths"] = [str(REPO_ROOT / "gascity" / "formulas")]
+    h.save()
+    assert h.wait(**REAL_LIMITS).code == 0
+    assert h.root_meta()["gc.build.ci_reason"] == "unreadable:gitea_helper_missing"

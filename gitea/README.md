@@ -247,14 +247,16 @@ pack:
   `pending` waits; `success`, `warning` and `skipped` pass; `failure` and
   `error` are red. Only-skipped is green even when the combined state says
   `pending`. No status within 5 minutes of the first round means no CI, and
-  the PR merges.
+  the PR merges. A repo declared in `no_ci` doesn't wait those 5 minutes.
 - **Read token for the gate.** gc runs checks without the publisher's
   environment, so the gate never sees `GC_GITEA_TOKEN_FILE`. Give it a
   read-only token (`read:repository`) in the city's `.gc/ci-gate.json`, keyed
   by the API base's `host:port`, for example
   `{"token_files": {"gitea.example:3001": "/home/ops/.config/gitea/ci-read.token"}}`.
   Without it, every PR-opening run fails with `ci_unreadable` and does not
-  merge.
+  merge. The same file takes two optional keys, `ask_once` and `no_ci` (keyed by
+  the same `host:port`); see "Ask once, and repos without CI" in the gascity
+  pack's README before setting either.
 - **Write token for the merge.** `ci-merge` runs in the publisher's session.
   `gitea_pr.py merge` reads `GC_GITEA_TOKEN_FILE` there, and nothing else
   does. It sends `POST /api/v1/repos/{owner}/{repo}/pulls/{n}/merge` with
@@ -265,8 +267,10 @@ pack:
 - A refused merge (branch protection, conflict, permission) records
   `gc.build.merge_status=failed:http_<code>`, leaves the PR open and fails the
   run. Nothing retries it.
-- The gate holds the rig's serial control lane while it waits, so other runs
-  in the rig pause at their next check until it returns.
+- By default the gate holds the rig's serial control lane while it waits, so
+  other runs in the rig pause at their next check until it returns. With
+  `ask_once` it looks once per call and frees the lane in between. That needs a
+  gc that knows exit 118: an older gc reads it as red CI and starts a fix round.
 - **Rollout:** create `.gc/ci-gate.json` first. Then import gascity from a
   version that has the steps, and bump this pack to the same version.
 

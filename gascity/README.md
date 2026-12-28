@@ -363,7 +363,8 @@ behaves exactly as before:
 
 1. **`ci-gate`** is a check loop. Its check, `assets/scripts/checks/ci-gate.sh`
    (`ci_gate.py wait`), is a script: it waits for the PR's CI with no agent
-   session and no model tokens, then records the verdict on the run root. Its
+   session and no model tokens, then records the verdict on the run root. (With
+   [`ask_once`](#ask-once-and-repos-without-ci) it looks once per call.) Its
    subject is the fix round, on `{{implementation_target}}`, so `--var
    implementation_target=<tier>` picks the builder for fixes too. Round 1's
    subject has nothing to fix and closes at once. On red, the gate writes a
@@ -395,13 +396,17 @@ How the gate reads CI:
   `pending` waits; `success`, `warning` and `skipped` pass; `failure` and
   `error` are red. A set of only skipped statuses is green even when Gitea's
   combined state says `pending`.
-- It polls every 60 seconds, each request with a 30-second timeout. If gc
-  re-runs the check (a dispatcher restart), the round resumes its deadline
-  from `gc.build.ci_round_started` instead of restarting it.
+- By default one call waits out the round: it polls every 60 seconds. With
+  `ask_once` each call polls once, and gc decides when to ask again. Each
+  request has a 30-second timeout in both modes.
+- The round's deadline and the "no CI" grace count from
+  `gc.build.ci_round_started`, so a later call (after "not yet", or after a
+  dispatcher restart) continues the round instead of restarting it.
 
 **No CI.** If no check or status appears within **5 minutes** of the first
 gate round, the repo is taken to have no CI for pull requests:
-`ci_status=none`, and the PR merges right away (subject to `merge`). Later
+`ci_status=none`, and the PR merges right away (subject to `merge`). A repo
+[declared in `no_ci`](#ask-once-and-repos-without-ci) skips the 5 minutes. Later
 rounds never conclude "no CI". CI existed (it was red), so a slow start after
 a fix push keeps them waiting until the round's timeout.
 
@@ -443,6 +448,59 @@ login. It reads a read token per API host from `<city>/.gc/ci-gate.json`:
   `ci_reason=unreadable:<code>`, `merge_status=skipped:ci_unreadable`, and the
   run fails with `ci_unreadable`. It never merges unverified.
 
+### Ask once, and repos without CI
+
+Two optional keys in the same file. Without them the gate works as described
+above.
+
+```json
+{
+  "token_files": {
+    "github.com": "/home/ops/.config/gc/github-ci-read.token",
+    "gitea.example:3001": "/home/ops/.config/gitea/ci-read.token"
+  },
+  "ask_once": true,
+  "no_ci": {
+    "github.com": ["acme/notes"],
+    "gitea.example:3001": ["acme/site"]
+  }
+}
+```
+
+**`ask_once`** (`true` or `false`, default `false`). With `true`, each call
+looks at the forge once and does not wait for CI. With a verdict it ends as usual.
+Without one it exits **118**, "not yet", writes no bead after the round's first
+look, and prints one line on stderr. gc then serves other work and asks again
+later, without spending an iteration. A call past `ci_timeout_minutes` still
+looks first, so a late green counts; anything without a verdict is then
+`timeout`.
+
+- **`ask_once` needs a gc that knows exit 118.** An older gc reads 118 as red
+  CI and starts a fix round. The pack doesn't detect the gc version. Pin the
+  pack first, install that gc, then set the key.
+- **Exit 75** means the call has no answer: `gc bd` failed at startup, or the
+  round's start could not be stored (then 118 would restart the clock at every
+  call). gc spends an iteration of this step on it, as on a red round, but
+  there are no findings to fix. `ask_once` makes many more calls per round, so
+  with it the lookup at startup is tried 4 times, 10 seconds apart, before the
+  call gives up. A longer outage of the store still spends an iteration.
+
+**`no_ci`** lists the repos that have no CI for pull requests, per host, as
+exact `owner/name` strings. The host is the same `host[:port]` as in
+`token_files`. Case doesn't matter, and there are no wildcards. It works in both
+modes. In round 1, the first look that shows an open PR without checks gives
+`ci_status=none` with `ci_reason=no_ci_declared`. The read token is still
+needed.
+
+- **A declared repo that does have CI can merge before its first check
+  appears.** Declare only repos that really have none.
+- If the forge does show a check, the checks count as for any repo, and the
+  summary line says `note=no_ci_declared_but_checks_found`.
+
+A malformed value turns off its own key only, and the summary line names the
+key, never the value: `note=ask_once_malformed` or `note=no_ci_malformed`. One
+bad entry voids all of `no_ci`.
+
 ### Metadata
 
 Every run whose publish opened or reused a PR ends with these on the workflow
@@ -457,24 +515,26 @@ root:
 A run that opened no PR gets `gc.build.merge_status=skipped:no_pr` and no
 `ci_status`. Supporting keys: `gc.build.ci_reason` (failing check names,
 `timeout_after_<n>m`, `unreadable:<code>`, `no_ci_within_<n>s`,
-`no_fix_pushed`), `gc.build.ci_head_sha`, `gc.build.ci_findings_path` and
+`no_ci_declared`, `no_fix_pushed`), `gc.build.ci_head_sha`, `gc.build.ci_findings_path` and
 `gc.build.ci_round_started`. The publish step records what the gate reads:
 `gc.build.pr_url`, `gc.build.pr_number`, `gc.build.publish_forge`,
 `gc.build.pr_head_branch` and `gc.build.pr_head_worktree`.
 
 ### Limits and rollout
 
-- **The gate holds the rig's control lane.** Each rig has one serial
+- **By default the gate holds the rig's control lane.** Each rig has one serial
   control-dispatcher, and it runs check scripts one at a time. While a gate
   waits (up to `ci_timeout_minutes` per round), other runs in the same rig
-  pause at their next check or fanout. They are delayed, not failed.
+  pause at their next check or fanout. They are delayed, not failed. With
+  `ask_once` the gate holds the lane only for the seconds of one look.
 - Round 1 always spends one short `{{implementation_target}}` turn that only
   closes, because a check loop runs its subject before its check.
 - **Rollout:** first create `.gc/ci-gate.json` and its read tokens in the city,
   then move the city's gascity import to a version that has these steps. A
   rig on the new version without the file fails every PR-opening run with
   `ci_unreadable`. Rigs that import `gc` from another source keep their
-  current publish-only behavior.
+  current publish-only behavior. Set `ask_once` last, once the installed gc
+  knows exit 118; `no_ci` works with any gc.
 
 ## Stable Workflow Override Interface
 
