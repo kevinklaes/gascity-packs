@@ -245,7 +245,12 @@ pack:
   the PR's head sha, then `GET
   /api/v1/repos/{owner}/{repo}/commits/{sha}/status`, paged. Per context,
   `pending` waits; `success`, `warning` and `skipped` pass; `failure` and
-  `error` are red. Only-skipped is green even when the combined state says
+  `error` are red. Before a context counts as red, the gate reads all its
+  statuses (`.../commits/{sha}/statuses`) and takes the newest Actions run: a
+  workflow that is started again, for example because the PR's text was edited,
+  cancels its older run, which can report that after the new one has started. A
+  check that was cancelled and not started again waits 5 minutes and is red
+  then. Only-skipped is green even when the combined state says
   `pending`. No status within 5 minutes of the first round means no CI, and
   the PR merges. A repo declared in `no_ci` doesn't wait those 5 minutes.
 - **Read token for the gate.** gc runs checks without the publisher's

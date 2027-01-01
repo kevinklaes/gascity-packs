@@ -542,7 +542,7 @@ def test_ask_once_with_an_unsaved_round_start(h, response, code) -> None:
 
 
 def show_calls(h) -> int:
-    return len([call for call in h.load()["calls"] if call[:2] == ["bd", "show"]])
+    return len([call for call in h.load()["calls"] if " ".join(["gc", *call[:2]]) == "gc bd show"])
 
 
 def test_ask_once_waits_out_a_short_outage_of_the_bead_store(h) -> None:

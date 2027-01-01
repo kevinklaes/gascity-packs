@@ -142,6 +142,25 @@ def test_green_then_merge_posts_squash_delete_once_with_the_write_token(env) -> 
     assert_tokens_placed(h, fake, gate, merged, merge_from=merge_from)
 
 
+def test_a_check_cancelled_by_a_newer_run_starts_no_fix_round(env) -> None:
+    h, server, fake, merge_env = env
+
+    def posted(number: int, state: str, run: int, description: str) -> dict:
+        return {"id": number, "context": "note", "status": state, "description": description,
+                "created_at": "2027-01-01T08:19:16Z", "target_url": f"{fake.url}/{OWNER}/{REPO}/actions/runs/{run}/jobs/0"}
+
+    waiting, late = posted(20, "pending", 1201, "Waiting to run"), posted(25, "failure", 1196, "Has been cancelled")
+    done = posted(30, "success", 1201, "Successful in 0s")
+    server.set("GET", PR, (200, pr_json()))
+    server.set("GET", status_path(NEW_SHA), (200, {"state": "failure", "statuses": [late], "total_count": 1}),
+               (200, {"state": "success", "statuses": [done], "total_count": 1}))
+    server.set("GET", status_path(NEW_SHA) + "es", (200, [late, waiting]))
+    gate = h.wait(1)
+    assert gate.code == 0, gate.err
+    assert h.root_meta()["gc.build.ci_status"] == "green"
+    assert h.root_meta()["gc.build.ci_rounds"] == "0"
+    assert_tokens_placed(h, fake, gate)
+
 def test_red_writes_findings_with_the_job_log_tail(env) -> None:
     h, server, fake, merge_env = env
     job_url = f"{fake.url}/{OWNER}/{REPO}/actions/runs/5/jobs/0"

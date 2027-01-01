@@ -173,7 +173,7 @@ jobs:
     # Each run downloads gc's whole Go module graph; CI_RUNNER_BIG names a
     # runner with room for it where one is set (see the Check job).
     runs-on: ${{ vars.CI_RUNNER_BIG || vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

@@ -394,8 +394,10 @@ How the gate reads CI:
 - **Gitea** (rigs that import the `gitea` pack): the pack's `gitea_pr.py
   ci-status`, which reads the PR's head sha and that commit's statuses.
   `pending` waits; `success`, `warning` and `skipped` pass; `failure` and
-  `error` are red. A set of only skipped statuses is green even when Gitea's
-  combined state says `pending`.
+  `error` are red, but of a check whose workflow was started again only the
+  newest run counts, and a cancelled check waits 5 minutes for a new run. A set
+  of only skipped statuses is green even when Gitea's combined state says
+  `pending`.
 - By default one call waits out the round: it polls every 60 seconds. With
   `ask_once` each call polls once, and gc decides when to ask again. Each
   request has a 30-second timeout in both modes.

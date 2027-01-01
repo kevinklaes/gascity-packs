@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -22,6 +23,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable, Dict, Iterator, Tuple
 import urllib.parse
 
@@ -894,6 +896,7 @@ def test_script_runs_standalone_with_help() -> None:
 PR7 = f"/api/v1/repos/{OWNER}/{REPO}/pulls/7"
 HEAD_SHA = "abc1234def5678abc1234def5678abc1234def56"
 STATUS_PATH = f"/api/v1/repos/{OWNER}/{REPO}/commits/{HEAD_SHA}/status"
+HISTORY_PATH = f"{STATUS_PATH}es"
 MERGE_PATH = f"{PR7}/merge"
 
 
@@ -965,6 +968,98 @@ def test_ci_status_maps_every_context_state(tmp_path) -> None:
     assert test["url"] == "http://x/1" and test["description"] == "boom line"
     assert all(entry.method == "GET" for entry in fake.log), "ci-status must be read-only"
     assert_secret_kept(run, fake)
+
+
+def at(seconds_ago: float) -> str:
+    return datetime.fromtimestamp(time.time() - seconds_ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def posted(number: int, state: str, run: int, description: str = "", seconds_ago: float = 0, context: str = "note") -> dict:
+    url = f"http://gitea.test/{OWNER}/{REPO}/actions/runs/{run}/jobs/0"
+    return {**status(context, state, url, description), "id": number, "created_at": at(seconds_ago)}
+
+
+def ci_checks(tmp_path, shown: list, history, *, expect_history: bool = True) -> list:
+    table = {("GET", PR7): (200, pr7()), ("GET", STATUS_PATH): (200, {"state": "failure", "statuses": shown, "total_count": len(shown)})}
+    if history is not None:
+        table[("GET", HISTORY_PATH)] = history
+    with fake_gitea(routes(table)) as fake:
+        run = run_main(read_argv("ci-status", fake, token_file(tmp_path)))
+    assert run.code == 0, run.err
+    assert any(entry.path == HISTORY_PATH for entry in fake.log) is expect_history
+    assert all(entry.method == "GET" for entry in fake.log), "ci-status must be read-only"
+    assert_secret_kept(run, fake)
+    return run.json["checks"]
+
+
+# One check as Forgejo posted it on 2027-01-01, when a PR's description was edited while run
+# 1196 was working: run 1201 replaces it, and 1196 reports its end after 1201 has started.
+REPLACED = [
+    (1, "pending", 1196, "Blocked by required conditions"),
+    (19, "failure", 1196, "Has been cancelled"),
+    (20, "pending", 1201, "Blocked by required conditions"),
+    (25, "failure", 1196, "Has been cancelled"),
+    (30, "success", 1201, "Successful in 0s"),
+]
+
+
+@pytest.mark.parametrize("seconds_ago", [0, 3600], ids=["now", "an_hour_ago"])
+@pytest.mark.parametrize(
+    ("last", "expected"), [(20, "pending"), (25, "pending"), (30, "pass")], ids=["before", "late_cancel", "done"]
+)
+def test_ci_status_takes_the_newest_run_of_a_check(tmp_path, last, expected, seconds_ago) -> None:
+    history = [posted(*entry, seconds_ago=seconds_ago) for entry in REPLACED if entry[0] <= last]
+    checks = ci_checks(tmp_path, [history[-1]], (200, history[::-1]), expect_history=last == 25)
+    assert [(c["name"], c["state"]) for c in checks] == [("note", expected)]
+
+
+def test_ci_status_newest_run_that_fails_is_red(tmp_path) -> None:
+    history = [posted(1, "failure", 10, "Has been cancelled"), posted(2, "failure", 11, "Failing after 3s"),
+               posted(3, "failure", 10, "Has been cancelled")]
+    (check,) = ci_checks(tmp_path, [history[-1]], (200, history))
+    assert check["state"] == "fail"
+    assert check["description"] == "Failing after 3s" and "/runs/11/" in check["url"]
+
+
+@pytest.mark.parametrize(("seconds_ago", "expected"), [(5, "pending"), (-5, "pending"), (400, "fail"), (-4000, "fail")])
+def test_ci_status_cancelled_and_not_started_again_is_red_after_the_grace(tmp_path, seconds_ago, expected) -> None:
+    item = posted(4, "failure", 10, "Has been cancelled", seconds_ago)
+    (check,) = ci_checks(tmp_path, [item], (200, [item]))
+    assert check["state"] == expected and check["description"] == "Has been cancelled"
+
+
+def test_ci_status_a_cancelled_check_does_not_hide_a_red_one(tmp_path) -> None:
+    shown = [posted(4, "failure", 10, "Has been cancelled"), posted(5, "failure", 10, "Failing after 9s", context="test")]
+    checks = ci_checks(tmp_path, shown, (200, shown))
+    assert {c["name"]: c["state"] for c in checks} == {"note": "pending", "test": "fail"}
+
+
+@pytest.mark.parametrize("created", ["", "yesterday", None])
+def test_ci_status_cancelled_without_a_readable_time_is_red(tmp_path, created) -> None:
+    item = {**posted(4, "failure", 10, "Has been cancelled"), "created_at": created}
+    (check,) = ci_checks(tmp_path, [item], (200, [item]))
+    assert check["state"] == "fail"
+
+
+def test_ci_status_red_stays_red_on_a_server_without_the_history(tmp_path) -> None:
+    (check,) = ci_checks(tmp_path, [posted(4, "failure", 10, "Failing after 9s")], None)
+    assert check["state"] == "fail"
+
+
+def test_ci_status_unreadable_history_is_an_error_not_a_verdict(tmp_path) -> None:
+    shown = [posted(4, "failure", 10, "Failing after 9s")]
+    table = {("GET", PR7): (200, pr7()), ("GET", STATUS_PATH): (200, {"state": "failure", "statuses": shown, "total_count": 1}),
+             ("GET", HISTORY_PATH): (503, {"message": "busy"})}
+    with fake_gitea(routes(table)) as fake:
+        run = run_main(read_argv("ci-status", fake, token_file(tmp_path)))
+    assert run.code == 2 and run.error["error"] == "http_503"
+
+
+def test_ci_status_reads_every_page_of_the_history(tmp_path) -> None:
+    shown = posted(200, "failure", 10, "Has been cancelled", 3600)
+    pages = {"1": [shown, *(posted(n, "pending", 10) for n in range(199, 150, -1))], "2": [posted(150, "pending", 11)]}
+    checks = ci_checks(tmp_path, [shown], lambda query, body: (200, pages.get(query["page"], [])))
+    assert checks[0]["state"] == "pending"
 
 
 def test_ci_status_pages_past_fifty_statuses(tmp_path) -> None:

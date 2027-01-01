@@ -14,7 +14,8 @@ Subcommands:
                 true or false and the `labels` it applied.
   pr-status     Read one PR: state (open, closed, merged), head sha and ref.
   ci-status     Read one PR's head sha and that commit's statuses, mapped to
-                pending / pass / fail per context. Read-only.
+                pending / pass / fail per context. The newest Actions run of
+                a context counts, not one it replaced. Read-only.
   ci-log-tail   Best effort: the tail of an Actions job log named by a status
                 target URL on the same host. Read-only.
   merge         Squash-merge one PR and delete its branch, pinned to a head
@@ -50,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import errno
 import json
 import os
@@ -58,6 +60,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 import urllib.error
 import urllib.parse
@@ -469,6 +472,19 @@ class GiteaClient:
                 return combined, statuses
         raise GiteaError("api_error", f"GET {path}: more than {MAX_PAGES} pages of statuses")
 
+    def status_history(self, owner: str, repo: str, sha: str) -> list:
+        """Every status ever posted for the commit, not only the last per context."""
+        path = self.repo_path(owner, repo, f"/commits/{urllib.parse.quote(sha, safe='')}/statuses")
+        history: list = []
+        for page in range(1, MAX_PAGES + 1):
+            items = self.call("GET", path, {"page": page, "limit": PAGE_LIMIT})
+            if not isinstance(items, list):
+                raise GiteaError("api_error", f"GET {path}: expected a JSON list")
+            history.extend(item for item in items if isinstance(item, dict))
+            if len(items) < PAGE_LIMIT:
+                return history
+        raise GiteaError("api_error", f"GET {path}: more than {MAX_PAGES} pages of statuses")
+
     def merge_pr(self, owner: str, repo: str, number: int, head_sha: str) -> None:
         self.call(
             "POST",
@@ -740,6 +756,66 @@ def map_status(item: Any) -> dict:
     }
 
 
+RUN_URL = re.compile(r"/actions/runs/(\d+)(?:/|$)")
+CANCELLED = ("has been cancelled", "has been canceled")
+# A workflow that is started again cancels its older run, and the two post their
+# statuses within seconds of each other, in any order.
+CANCELLED_GRACE_SECONDS = 300.0
+
+
+def _run_and_id(item: Mapping[str, Any]) -> tuple[int, int] | None:
+    """(Actions run, status id): the order of one context's statuses, or None."""
+    match = RUN_URL.search(str(item.get("target_url") or ""))
+    number = item.get("id")
+    return (int(match.group(1)), number) if match and isinstance(number, int) else None
+
+
+def _newest_run(item: Any, history: Sequence[Mapping[str, Any]]) -> Any:
+    """The last status of the newest run of `item`'s context.
+
+    The server's own view takes the status that was posted last. That can be the
+    "Has been cancelled" of a run that a newer one has already replaced.
+    """
+    if not isinstance(item, dict) or _run_and_id(item) is None:
+        return item
+    same = [old for old in history if old.get("context") == item.get("context") and _run_and_id(old)]
+    return max([item, *same], key=_run_and_id)
+
+
+def _just_cancelled(item: Any, now: float) -> bool:
+    """Cancelled moments ago, so the run that replaces it may not have posted yet."""
+    if not isinstance(item, dict) or str(item.get("description") or "").strip().lower() not in CANCELLED:
+        return False
+    try:
+        posted = datetime.fromisoformat(str(item.get("created_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if posted.tzinfo is None:
+        posted = posted.replace(tzinfo=timezone.utc)
+    return abs(now - posted.timestamp()) < CANCELLED_GRACE_SECONDS
+
+
+def settle_reds(client: GiteaClient, owner: str, repo: str, sha: str, statuses: Sequence[Any], now: float) -> list[dict]:
+    """Map the statuses, after a second look at each red one."""
+    checks = [map_status(item) for item in statuses]
+    if not any(check["state"] == "fail" for check in checks):
+        return checks
+    try:
+        history = client.status_history(owner, repo, sha)
+    except GiteaError as exc:
+        if exc.code != "http_404":
+            raise
+        history = []  # a server without the list: its own view stands
+    for index, check in enumerate(checks):
+        if check["state"] != "fail":
+            continue
+        newest = _newest_run(statuses[index], history)
+        checks[index] = map_status(newest)
+        if checks[index]["state"] == "fail" and _just_cancelled(newest, now):
+            checks[index]["state"] = "pending"
+    return checks
+
+
 def cmd_pr_status(args, env, git, warn, opener=None) -> dict:
     number = _positive(args.number, "--number")
     client = _read_client(args, env, warn, opener)
@@ -759,7 +835,7 @@ def cmd_ci_status(args, env, git, warn, opener=None) -> dict:
         "head_sha": head_sha,
         "head_ref": status["head_ref"],
         "combined_state": combined,
-        "checks": [map_status(item) for item in statuses],
+        "checks": settle_reds(client, args.owner, args.repo, head_sha, statuses, time.time()),
         "forge": "gitea",
     }
 
