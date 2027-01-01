@@ -320,8 +320,11 @@ def server_restart(env: Dict[str, str]) -> int:
         return 1
     deadline = time.monotonic() + START_WAIT_S
     while time.monotonic() < deadline:
-        if _answers(paths["socket"]):
-            return _print_status(paths["socket"])
+        try:
+            if _answers(paths["socket"]):
+                return _print_status(paths["socket"])
+        except OSError:
+            pass  # the old core answered `hello`, then the restart dropped this call
         time.sleep(0.02)
     return 1
 
