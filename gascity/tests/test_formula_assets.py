@@ -6935,7 +6935,7 @@ description = "Override sink that writes the base triage report contract."
             }
             result = subprocess.run([str(script)], capture_output=True, env=env, text=True)
 
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 75)
         self.assertIn("gmol: gc ready failed for status:", result.stderr)
         self.assertIn("DISTINCTIVE_LIST_FAILURE", result.stderr)
 
@@ -7010,7 +7010,7 @@ description = "Override sink that writes the base triage report contract."
             }
             result = subprocess.run([str(script)], capture_output=True, env=env, text=True)
 
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 75)
         self.assertIn("gmol: gc ready failed for status:", result.stderr)
         self.assertIn("REVIEW_MEMBER_READ_FAILURE", result.stderr)
         self.assertNotIn("needs another iteration", result.stdout)
@@ -7042,10 +7042,98 @@ description = "Override sink that writes the base triage report contract."
             }
             result = subprocess.run([str(script)], capture_output=True, env=env, text=True)
 
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 75)
         self.assertIn("gmol: gc ready failed for status:", result.stderr)
         self.assertIn("GAP_MEMBER_READ_FAILURE", result.stderr)
         self.assertNotIn("needs another iteration", result.stdout)
+
+    # A run whose root is in a rig store is read from that rig, filtered by bd:
+    # `gc ready` may fetch every closed bead of every rig first, which a large
+    # rig makes slower than gc's limit for one read.
+
+    def run_rig_check(self, gate: str, rig_list: str, *, ready: str = "exit 9") -> tuple:
+        """Run `gate` for a run in rig:big. `rig_list` and `ready` are shell for the two reads."""
+        root = pathlib.Path(__file__).resolve().parents[1]
+        verdicts = {
+            "implementation-review-approved.sh": {"code_review.verdict": "approve"},
+            "gap-analysis-approved.sh": {"gap_analysis.verdict": "done"},
+            "design-review-approved.sh": {"design_review.verdict": "done", "gc.scope_ref": "review.iteration.2"},
+        }
+        # bd gives a number in metadata as a number, and leaves the rest as text.
+        member = {"id": "m-1", "updated_at": "2027-01-01T19:00:00Z",
+                  "metadata": {"gc.root_bead_id": "root", "gc.attempt": 2, **verdicts[gate]}}
+        check = {"metadata": {"gc.root_bead_id": "root", "gc.attempt": 2, "gc.scope_ref": "review.iteration.2",
+                              "gc.root_store_ref": "rig:big"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            (tmp_path / "members").write_text(json.dumps([member]), encoding="utf-8")
+            text = {**member, "metadata": {key: str(value) for key, value in member["metadata"].items()}}
+            (tmp_path / "ready").write_text(json.dumps([text]), encoding="utf-8")
+            (tmp_path / "check").write_text(json.dumps([check]), encoding="utf-8")
+            fake_gc = bin_dir / "gc"
+            fake_gc.write_text(
+                "#!/usr/bin/env bash\n"
+                f"cd {tmp}\n"
+                "case \"gc $1 $2\" in\n"
+                "  'gc bd show') cat check ;;\n"
+                f"  'gc bd list') echo \"$*\" >>lists; {rig_list} ;;\n"
+                f"  'gc ready'*) echo \"$*\" >>readies; {ready} ;;\n"
+                "  *) exit 2 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_gc.chmod(0o755)
+            sleep = bin_dir / "sleep"
+            sleep.write_text("#!/bin/sh\n", encoding="utf-8")
+            sleep.chmod(0o755)
+            env = {**os.environ, "GC_BEAD_ID": "check", "GC_ITERATION": "2",
+                   "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+            script = root / "assets" / "scripts" / "checks" / gate
+            result = subprocess.run([str(script)], capture_output=True, env=env, text=True)
+            calls = [(tmp_path / name).read_text(encoding="utf-8").splitlines() if (tmp_path / name).exists() else []
+                     for name in ("lists", "readies")]
+        return result, calls[0], calls[1]
+
+    REVIEW_GATES = ("implementation-review-approved.sh", "gap-analysis-approved.sh", "design-review-approved.sh")
+
+    def test_review_checks_read_the_members_from_the_runs_own_rig(self) -> None:
+        for gate in self.REVIEW_GATES:
+            with self.subTest(gate):
+                result, lists, readies = self.run_rig_check(gate, "cat members")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(lists), 1)
+                self.assertIn("--rig big --metadata-field gc.root_bead_id=root --all", lists[0])
+                self.assertIn("--limit 0", lists[0])
+                self.assertEqual(readies, [], "the read over every rig is not needed")
+
+    def test_review_checks_ask_the_rig_twice_before_the_wider_read(self) -> None:
+        for gate in self.REVIEW_GATES:
+            with self.subTest(gate):
+                once = "if [ -e tried ]; then cat members; else touch tried; echo '503 busy' >&2; exit 1; fi"
+                result, lists, readies = self.run_rig_check(gate, once)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((len(lists), readies), (2, []))
+
+    def test_review_checks_fall_back_to_gc_ready(self) -> None:
+        for gate in self.REVIEW_GATES:
+            for answer in ("echo refused >&2; exit 1", "echo '[]'", "echo not-json"):
+                with self.subTest(gate, answer=answer):
+                    result, lists, readies = self.run_rig_check(gate, answer, ready="cat ready")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((len(lists), len(readies)), (2, 4))
+                    self.assertIn("asking gc ready", result.stderr)
+
+    def test_review_checks_without_any_read_give_no_verdict(self) -> None:
+        for gate in self.REVIEW_GATES:
+            with self.subTest(gate):
+                result, _, readies = self.run_rig_check(gate, "echo RIG_DOWN >&2; exit 1", ready="exit 1")
+                self.assertEqual(result.returncode, 75)
+                self.assertEqual(len(readies), 4)
+                self.assertIn("RIG_DOWN", result.stderr)
+                self.assertIn("there is no verdict", result.stderr)
+                self.assertNotIn("needs another", result.stdout)
 
     # The three tests below pin the capture sites the fixtures above never
     # reach. Every fixture above fails the *first* `gc bd show`, which short

@@ -1,7 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-gmol() {   # root_id -> molecule-member JSON array
+own_rig_members() {   # root_id store_ref -> molecule-member JSON array, or 1
+    # One read of the run's own rig, filtered by bd. `gc ready` below may fetch
+    # every bead of every rig before it filters: with 17,600 closed beads in one
+    # rig that took 184 s, more than gc's 120 s limit for a read, and no review
+    # in that city could pass. This one took 0.7 s there.
+    #
+    # Only a run whose root is in a rig store has a rig to name. Where this read
+    # is refused (a city that relocates the graph class) or finds nothing, which
+    # a run with a check in it never does, the caller asks `gc ready`.
+    local root="$1" rig="${2#rig:}" try out
+    [ "$rig" != "$2" ] && [ -n "$rig" ] || return 1
+    for try in 1 2; do
+        [ "$try" = 1 ] || sleep 5
+        # bd keeps a number in metadata a number; gc's reader, and the
+        # comparisons below, have text.
+        if out="$(gc bd list --rig "$rig" --metadata-field "gc.root_bead_id=$root" --all \
+                --include-infra --include-gates --include-templates --limit 0 --json)" &&
+            printf '%s\n' "$out" | jq -e '
+                if type == "array" and length > 0 then . else error("no members") end
+                | unique_by(.id)
+                | map(.metadata = ((.metadata // {}) | map_values(
+                    select(. != null) | if type == "string" then . else tojson end)))'; then
+            return 0
+        fi
+    done
+    echo "gmol: gc bd list in rig $rig gave no members; asking gc ready" >&2
+    return 1
+}
+
+gmol() {   # root_id store_ref -> molecule-member JSON array
+    # Without a readable member set there is no verdict, which is not a "no":
+    # the callers exit 75 (infrastructure) instead of asking for another pass.
     # `gc bd list --metadata-field` is a collection query carrying no bead id,
     # so on a city that relocates the graph class bd has nothing to route on and
     # refuses the read -- and the `2>/dev/null` below turned that refusal into an
@@ -15,7 +46,11 @@ gmol() {   # root_id -> molecule-member JSON array
     # gate has a 10m budget and each `gc ready` costs ~17s on a loaded city.
     # A leg that fails is reported on stderr and fails the function rather than
     # contributing an empty set -- silent starvation is the bug being fixed.
-    local root="$1" tmp st rc=0
+    local root="$1" out tmp st rc=0
+    if out="$(own_rig_members "$root" "${2-}")"; then
+        printf '%s\n' "$out"
+        return
+    fi
     tmp="$(mktemp -d)" || return 1
     for st in open in_progress blocked closed; do
         { gc ready --metadata-field "gc.root_bead_id=$root" --status "$st" --limit 0 --json \
@@ -69,7 +104,10 @@ if [ -z "$PARENT_ROOT" ]; then
   PARENT_ROOT="$ROOT_ID"
 fi
 
-MATCHES="$(gmol "$PARENT_ROOT")"
+if ! MATCHES="$(gmol "$PARENT_ROOT" "$(metadata_value "$ROOT_JSON" "gc.root_store_ref")")"; then
+  echo "gap check: the run's beads can't be read, so there is no verdict" >&2
+  exit 75
+fi
 
 VERDICT="$(printf '%s\n' "$MATCHES" | jq -r --arg attempt "$ATTEMPT" '
   [
