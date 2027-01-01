@@ -334,9 +334,15 @@ def test_unreadable_ci_fails_fast(h, setup, code) -> None:
     assert_secret_kept(h, result, merged)
 
 
-def test_gh_missing_from_the_gate_path_is_unreadable(h) -> None:
+def test_gh_missing_from_the_gate_path_is_unreadable(h, tmp_path) -> None:
     (h.bin / "gh").unlink()
-    result = h.wait()
+    # GitHub's machines have a real gh in /usr/bin: link everything else there.
+    system = tmp_path / "system-bin"
+    system.mkdir()
+    for tool in (*Path("/usr/bin").iterdir(), *Path("/bin").iterdir()):
+        if tool.name != "gh" and not (system / tool.name).is_symlink():
+            (system / tool.name).symlink_to(tool)
+    result = h.wait(PATH=f"{h.bin}:{system}")
     assert result.code == 0
     assert h.root_meta()["gc.build.ci_reason"] == "unreadable:gh_missing"
 
