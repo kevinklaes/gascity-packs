@@ -4,10 +4,18 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    # forgejo/**: a fork's pull requests live on its own server and are sent
+    # to these branches, to run on GitHub's machines.
+    branches: [main, "forgejo/**"]
 
 permissions:
   contents: read
+
+# A newer run of a pull request cancels its older one. Runs on main are never
+# cancelled and don't wait for each other.
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   check:
