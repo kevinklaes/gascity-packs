@@ -50,6 +50,12 @@ on:
 permissions:
   contents: read
 
+# A newer run of a pull request cancels its older one. Runs on main are never
+# cancelled and don't wait for each other.
+concurrency:
+  group: pack-release-compatibility-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   latest-pack-releases:
     name: Latest pack releases
