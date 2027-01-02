@@ -403,6 +403,58 @@ def test_build_basic_label_errors_are_not_step_7_failures() -> None:
     assert "label errors in step 6" in flat(section(text, "7. Failure handling"))
 
 
+# The prompts that open the pull request themselves. Each shell call is a new
+# shell, so a body file made in one call is lost in the next.
+OPEN_PR_PROMPTS = ("workflows/build-basic/publish.md", "workflows/publish/open-pr.md")
+
+
+def body_file_block(text: str) -> str:
+    """The one fenced block that names `BODY_FILE`."""
+    blocks = [block for block in re.findall(r"^```[a-z]*\n(.*?)^```$", text, re.MULTILINE | re.DOTALL) if "BODY_FILE" in block]
+    assert len(blocks) == 1, f"{len(blocks)} code blocks name BODY_FILE; one block must make, use and remove the file"
+    return blocks[0]
+
+
+@pytest.mark.parametrize("rel", OPEN_PR_PROMPTS)
+def test_one_block_makes_uses_and_removes_the_body_file(rel: str) -> None:
+    block = body_file_block(read(GITEA_ASSETS, rel))
+    steps = (
+        "BODY_FILE=$(mktemp ",
+        "cat > \"$BODY_FILE\" <<'GITEA_PR_BODY_END'\n",
+        "\nGITEA_PR_BODY_END\n",
+        'python3 "$GITEA_PR" open-pr',
+        '--body-file "$BODY_FILE"',
+        "STATUS=$?",
+        'rm -f "$BODY_FILE"',
+        'test "$STATUS" -eq 0',
+    )
+    places = [block.find(step) for step in steps]
+    assert -1 not in places, f"{rel} lacks {steps[places.index(-1)]!r}"
+    assert places == sorted(places), f"{rel} has the steps of the body file out of order"
+
+
+@pytest.mark.parametrize("rel", OPEN_PR_PROMPTS)
+def test_the_label_line_can_be_left_out(rel: str) -> None:
+    """A backslash left at the end would pass the next line to the script as an argument."""
+    lines = body_file_block(read(GITEA_ASSETS, rel)).splitlines()
+    last = lines.index('  --body-file "$BODY_FILE"')
+    assert lines[last + 1] == "STATUS=$?"
+    label = next(i for i, line in enumerate(lines) if line.startswith("  --label "))
+    assert label < last and lines[label].endswith(" \\") and lines[label - 1].endswith(" \\")
+
+
+@pytest.mark.parametrize("rel", OPEN_PR_PROMPTS)
+def test_an_empty_body_is_retried_exactly_once(rel: str) -> None:
+    text = flat(read(GITEA_ASSETS, rel))
+    for needle in ("one shell call", "`body_empty`", "exactly once", "gc.failure_class=body_empty", "`body_set"):
+        assert needle in text, f"{rel} lacks {needle!r}"
+
+
+def test_build_basic_failure_step_names_the_body_retry() -> None:
+    step = flat(section(read(GITEA_ASSETS, "workflows/build-basic/publish.md"), "7. Failure handling"))
+    assert "`body_empty` retry there" in step
+
+
 # build-basic's CI gate prompts are not shadowed: all forge logic lives in
 # gascity's ci_gate.py (which calls this pack's gitea_pr.py). If someone adds a
 # gh or HTTP command to them, a gitea rig would reach for GitHub, so they must

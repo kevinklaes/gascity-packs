@@ -96,7 +96,7 @@ def fake_gitea(responder: Responder) -> Iterator[FakeGitea]:
             self.end_headers()
             self.wfile.write(data)
 
-        do_GET = do_POST = _handle
+        do_GET = do_POST = do_PATCH = _handle
 
         def log_message(self, *args) -> None:  # keep test output quiet
             pass
@@ -118,10 +118,12 @@ def pr_json(
     base: str = "main",
     full_name: str = f"{OWNER}/{REPO}",
     labels: list[dict] | None = None,
+    body: object = "Already described.\n",
 ) -> dict:
     return {
         "number": number,
         "state": "open",
+        "body": body,
         "html_url": f"http://gitea.test/{OWNER}/{REPO}/pulls/{number}",
         "head": {"ref": head, "repo_id": 1, "repo": {"full_name": full_name}},
         "base": {"ref": base, "repo_id": 1, "repo": {"full_name": f"{OWNER}/{REPO}"}},
@@ -136,11 +138,21 @@ def label_json(label_id: int, name: str) -> dict:
 RELEASE_LABELS = [label_json(11, "release:major"), label_json(12, "release:minor"), label_json(13, "release:patch")]
 
 
-def scripted(lists: list[list], post: tuple[int, object] = (201, pr_json(7)), status_for_get: int = 200) -> Responder:
-    """GET pulls returns the next list in `lists` (empty once exhausted); POST returns `post`."""
+def scripted(
+    lists: list[list],
+    post: tuple[int, object] = (201, pr_json(7)),
+    status_for_get: int = 200,
+    patch: tuple[int, object] = (201, pr_json(5)),
+) -> Responder:
+    """GET pulls returns the next list in `lists` (empty once exhausted); POST returns `post`.
+
+    PATCH on one pull request returns `patch`.
+    """
     pending = list(lists)
 
     def respond(method, path, query, body):
+        if method == "PATCH" and path.startswith(f"{PULLS}/"):
+            return patch[0], patch[1], {}
         if path != PULLS:
             return 404, {"message": "not found"}, {}
         if method == "GET":
@@ -188,7 +200,21 @@ def run_main(argv: list[str], env: dict | None = None, git=no_git) -> Run:
     return Run(code, out.getvalue(), err.getvalue())
 
 
-def open_pr_argv(fake: FakeGitea, tok: Path, *extra: str, head: str = "feature", base: str = "main") -> list[str]:
+BODY_TEXT = "What changed, and why: `$HOME` stays as it is.\n\n- one\n"
+
+
+def body_file(directory: Path, content: str = BODY_TEXT) -> Path:
+    path = directory / "pr-body.md"
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def open_pr_argv(
+    fake: FakeGitea, tok: Path, *extra: str, head: str = "feature", base: str = "main", with_body: bool = True
+) -> list[str]:
+    """Passes a body file, unless `extra` has its own `--body-file` or `with_body` is off."""
+    if with_body and "--body-file" not in extra:
+        extra = (*extra, "--body-file", str(body_file(tok.parent)))
     return [
         "open-pr",
         "--origin", f"{fake.url}/{OWNER}/{REPO}.git",
@@ -483,6 +509,7 @@ def test_e9_creates_when_none_open(tmp_path) -> None:
     assert run.code == 0, run.err
     result = run.json
     assert result["created"] is True and result["number"] == 7
+    assert result["body_set"] is False
     assert result["url"].endswith("/pulls/7")
     assert (result["head"], result["base"], result["owner"], result["repo"], result["forge"]) == (
         "feature", "main", OWNER, REPO, "gitea")
@@ -587,6 +614,7 @@ def test_unreachable_server_maps_to_api_error(tmp_path) -> None:
         "open-pr", "--origin", f"http://127.0.0.1:{port}/{OWNER}/{REPO}.git",
         "--head", "feature", "--base", "main", "--title", "t",
         "--token-file", str(token_file(tmp_path)), "--timeout", "5",
+        "--body-file", str(body_file(tmp_path)),
     ]
     run = run_main(argv)
     assert run.code == 2 and run.error["error"] == "api_error"
@@ -625,6 +653,140 @@ def test_raised_errors_never_carry_the_token(tmp_path) -> None:
 
 
 # --------------------------------------------------------------------------
+# the description: refused when empty, filled in on a reused PR that has none
+
+
+def missing_flag(tmp_path: Path) -> list[str]:
+    return []
+
+
+def empty_path(tmp_path: Path) -> list[str]:
+    return ["--body-file", ""]
+
+
+def empty_file(tmp_path: Path) -> list[str]:
+    return ["--body-file", str(body_file(tmp_path, ""))]
+
+
+def blank_file(tmp_path: Path) -> list[str]:
+    return ["--body-file", str(body_file(tmp_path, " \n\t\n"))]
+
+
+@pytest.mark.parametrize(
+    ("flags", "problem"),
+    [
+        (missing_flag, "--body-file is missing"),
+        (empty_path, "--body-file is an empty path"),
+        (empty_file, "is an empty file"),
+        (blank_file, "holds only white space"),
+    ],
+)
+def test_no_description_is_refused_before_the_token_is_read(tmp_path, monkeypatch, flags, problem) -> None:
+    with fake_gitea(scripted([[]])) as fake:
+        # An absent token file must not win over the missing description.
+        absent = run_main(open_pr_argv(fake, tmp_path / "absent.token", *flags(tmp_path), with_body=False))
+        monkeypatch.setattr(gitea_pr, "read_token", lambda *args: pytest.fail("the token was read"))
+        present = run_main(open_pr_argv(fake, token_file(tmp_path), *flags(tmp_path), with_body=False))
+    for run in (absent, present):
+        assert run.code == 2 and run.out == ""
+        assert run.error["error"] == "body_empty"
+        assert problem in run.error["message"]
+        assert "pass its path with --body-file, in the same shell call" in run.error["message"]
+        assert_secret_kept(run)
+    assert fake.log == []
+
+
+def test_an_unreadable_body_file_keeps_its_own_error(tmp_path) -> None:
+    absent = tmp_path / "absent.md"
+    latin = tmp_path / "latin.md"
+    latin.write_bytes("caf\u00e9\n".encode("latin-1"))
+    with fake_gitea(scripted([[]])) as fake:
+        for path, reason in ((absent, "FileNotFoundError"), (latin, "UnicodeDecodeError")):
+            run = run_main(open_pr_argv(fake, token_file(tmp_path), "--body-file", str(path)))
+            assert run.code == 2
+            assert run.error == {
+                "error": "body_unreadable",
+                "message": f"--body-file {path} cannot be read ({reason})",
+            }
+    assert fake.log == []
+
+
+@pytest.mark.parametrize("empty", ["", None, "\n "])
+def test_an_empty_description_on_a_reused_pr_is_filled_in(tmp_path, empty) -> None:
+    with fake_gitea(scripted([[pr_json(5, body=empty)]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path)))
+    assert run.code == 0, run.err
+    assert run.json["created"] is False and run.json["number"] == 5
+    assert run.json["body_set"] is True
+    assert [(e.method, e.path) for e in fake.log] == [("GET", PULLS), ("PATCH", f"{PULLS}/5")]
+    assert fake.log[1].body == {"body": BODY_TEXT}
+    assert_secret_kept(run, fake)
+
+
+def without_body(pr: dict) -> dict:
+    return {key: value for key, value in pr.items() if key != "body"}
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [pr_json(5, body="Edited by hand"), without_body(pr_json(5)), pr_json(5, body=0), pr_json(5, body=[])],
+    ids=["text", "no_field", "number", "list"],
+)
+def test_a_description_with_text_or_an_unknown_one_is_never_changed(tmp_path, existing) -> None:
+    with fake_gitea(scripted([[existing]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path)))
+    assert run.code == 0, run.err
+    assert run.json["created"] is False and run.json["body_set"] is False
+    assert [e.method for e in fake.log] == ["GET"]
+    assert_secret_kept(run, fake)
+
+
+@pytest.mark.parametrize("status", [409, 422])
+@pytest.mark.parametrize(("existing", "filled_in"), [("", True), ("Edited by hand", False)])
+def test_the_description_rule_holds_after_a_conflict_on_post(tmp_path, status, existing, filled_in) -> None:
+    lists = [[], [pr_json(9, body=existing)]]
+    with fake_gitea(scripted(lists, post=(status, {"message": "pull request already exists"}))) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path)))
+    assert run.code == 0, run.err
+    assert run.json["created"] is False and run.json["body_set"] is filled_in
+    repair = [("PATCH", f"{PULLS}/9")] if filled_in else []
+    assert [(e.method, e.path) for e in fake.log] == [("GET", PULLS), ("POST", PULLS), ("GET", PULLS), *repair]
+    assert_secret_kept(run, fake)
+
+
+def test_a_forks_empty_description_is_not_touched(tmp_path) -> None:
+    fork = pr_json(4, full_name="someone/demo-app", body="")
+    with fake_gitea(scripted([[fork]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path)))
+    assert run.code == 0, run.err
+    assert run.json["created"] is True and run.json["body_set"] is False
+    assert [e.method for e in fake.log] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_a_failed_repair_is_an_error_that_names_the_pr(tmp_path, status) -> None:
+    refused = (status, {"message": f"status {status} {SENTINEL}"})
+    with fake_gitea(labelled([[pr_json(5, body="")]], patch=refused)) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path), "--label", "release:minor"))
+    assert run.code == 2 and run.out == ""
+    error = run.error
+    url = pr_json(5)["html_url"]
+    assert error["error"] == f"http_{status}"
+    assert (error["pr_url"], error["pr_number"], error["created"]) == (url, 5, False)
+    assert f"PR #5 ({url}) is open but its description is still empty" in error["message"]
+    assert calls(fake) == [("GET", PULLS), ("PATCH", f"{PULLS}/5")], "no label request after a failed repair"
+    assert_secret_kept(run, fake)
+
+
+def test_an_empty_pr_without_a_number_is_an_error_without_a_request(tmp_path) -> None:
+    with fake_gitea(scripted([[{**pr_json(5, body=""), "number": None}]])) as fake:
+        run = run_main(open_pr_argv(fake, token_file(tmp_path)))
+    assert run.code == 2 and run.error["error"] == "api_error"
+    assert run.error["pr_url"] == pr_json(5)["html_url"] and run.error["created"] is False
+    assert [e.method for e in fake.log] == ["GET"]
+
+
+# --------------------------------------------------------------------------
 # --label: add existing repo labels to the opened or reused PR
 
 
@@ -633,9 +795,10 @@ def labelled(
     repo_labels: list[dict] = RELEASE_LABELS,
     post: tuple[int, object] = (201, pr_json(7)),
     add_status: int = 200,
+    patch: tuple[int, object] = (201, pr_json(5)),
 ) -> Responder:
     """`scripted` plus the repo label list (paged by limit/page) and the issue-labels POST."""
-    pulls = scripted(lists, post=post)
+    pulls = scripted(lists, post=post, patch=patch)
     by_id = {label["id"]: label for label in repo_labels}
 
     def respond(method, path, query, body):
@@ -838,7 +1001,8 @@ def test_e12_missing_token_fails_closed_without_gh(tmp_path, shim_path) -> None:
     with fake_gitea(scripted([[]])) as fake:
         repo = git_checkout(tmp_path, f"{fake.url}/{OWNER}/{REPO}.git", bin_dir)
         command, env, result = run_wrapper(
-            repo, bin_dir, home, ["--base", "main", "--title", "feat: widget"],
+            repo, bin_dir, home,
+            ["--base", "main", "--title", "feat: widget", "--body-file", str(body_file(tmp_path))],
             extra_env={"GITEA_TOKEN": SENTINEL},
         )
     assert result.returncode == 2, result.stderr
@@ -860,7 +1024,10 @@ def test_e9_through_the_wrapper_keeps_the_token_out_of_argv_and_env(tmp_path, sh
     token_path.chmod(0o600)
     with fake_gitea(scripted([[]])) as fake:
         repo = git_checkout(tmp_path, f"{fake.url}/{OWNER}/{REPO}.git", bin_dir)
-        command, env, result = run_wrapper(repo, bin_dir, home, ["--base", "main", "--title", "feat: widget"])
+        command, env, result = run_wrapper(
+            repo, bin_dir, home,
+            ["--base", "main", "--title", "feat: widget", "--body-file", str(body_file(tmp_path))],
+        )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["created"] is True
     assert json.loads(result.stdout)["head"] == "feature"

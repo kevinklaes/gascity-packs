@@ -134,20 +134,24 @@ On an importing rig, the `build-basic` publish step (run by gascity's
    `--force-with-lease`. No token is used.
 4. If `open_pr` is off, it **stops** after the push. The token file is never
    read.
-5. It writes the sanitized PR body to a `mktemp` file outside the worktree,
-   and collects the labels the final report or body names (see "Labels"). In a
-   release-label repo the body also gets one `## Changelog` section, which
-   `release-label-check` requires.
-6. It runs `gitea_pr.py open-pr --head <branch> --base <rig default_branch>
-   --title ... --body-file ... [--label <name> ...]`, then removes the body
-   file. The script lists open PRs (paginated) and reuses one that matches
-   head, base and repo (`created=false`). Otherwise it creates the PR
-   (`created=true`). A 409 or 422 on create is resolved by listing again, so a
-   re-run never makes a duplicate. Then it adds each label.
+5. It prepares the sanitized PR title and body, and collects the labels the
+   final report or body names (see "Labels"). In a release-label repo the body
+   also gets one `## Changelog` section, which `release-label-check` requires.
+6. In one shell call it writes the body to a `mktemp` file outside the
+   worktree, runs `gitea_pr.py open-pr --head <branch> --base <rig
+   default_branch> --title ... [--label <name> ...] --body-file ...`, and
+   removes the file. Without a description the script refuses with `body_empty`
+   before any request, and the step tries once more. The script lists open PRs
+   (paginated) and reuses one that matches head, base and repo
+   (`created=false`). Otherwise it creates the PR (`created=true`). A 409 or 422
+   on create is resolved by listing again, so a re-run never makes a duplicate.
+   A reused PR whose description is empty gets this one (`body_set=true`). Then
+   it adds each label.
 7. It records the result and closes the step, naming the PR URL and state.
 
-A reused PR keeps its existing description, so a missing `## Changelog` section
-has to be added there by hand.
+A description that has text is never changed, so a `## Changelog` section
+missing from a reused PR's description has to be added there by hand. Only an
+empty description is filled in.
 
 When `push` and `open_pr` are both off, the step records the same `noop`
 result gascity does, and never reads the token.
@@ -363,17 +367,19 @@ back to `gh` or GitHub.
 | `base_unresolved` | No `--base`, and `origin/HEAD` is unset. |
 | `head_unresolved` / `head_is_base` | Detached HEAD with no `--head`, or the head is the base. |
 | `title_empty` / `body_unreadable` | Bad title or body input. |
+| `body_empty` | No description: no `--body-file`, an empty path, an empty file, or a file of only white space. Checked before the token is read. |
 | `label_empty` | A `--label` is blank. Checked before the token is read. |
 | `label_missing` | The PR is open, but the repo has no label by that name (`missing` lists them). The error line carries `pr_url`, `pr_number`, `created`. |
 | `label_failed` | The PR is open, but labelling it failed (`cause` is the HTTP or API code). Same PR fields. |
-| `http_<status>` | Gitea answered with an error (`http_401` is a bad token, `http_404` a wrong repo or no access, `http_302` a refused redirect). |
-| `api_error` | The server couldn't be reached, or the reply wasn't JSON. |
+| `http_<status>` | Gitea answered with an error (`http_401` is a bad token, `http_404` a wrong repo or no access, `http_302` a refused redirect). If filling in a reused PR's empty description failed, the line carries `pr_url`, `pr_number`, `created`. |
+| `api_error` | The server couldn't be reached, or the reply wasn't JSON. Same PR fields when it happened while filling in a description. |
 
 To finish by hand after a failure, the pushed branch is still on the remote.
 Open the repo in the Gitea web UI, choose **New Pull Request**, select the rig's
 default branch as the base and the pushed branch as the head, and create it.
 Then fix the cause (usually the token file or `GC_GITEA_BASE_URL`) before the
-next run. A re-run finds the PR you opened and reuses it.
+next run. A re-run finds the PR you opened and reuses it, and fills in its
+description if that is empty.
 
 Check the configuration without touching the token:
 
@@ -389,8 +395,9 @@ GC_TEST_BIN="$(command -v gc)" python3 -m pytest gitea/tests/test_composition_li
 ```
 
 The unit tests run the script against a local fake Gitea (`http.server` on
-127.0.0.1). They cover create, reuse, the 409/422 race, pagination, labels
-(created and reused PRs, already present, missing, label pagination), HTTP
-errors, refused redirects, and a sentinel token that must never appear outside
-the `Authorization` header. The live test stands up scratch cities with a real
+127.0.0.1). They cover create, reuse, the 409/422 race, pagination, a missing
+description, filling in an empty one on a reused PR (and leaving any other
+alone), labels (created and reused PRs, already present, missing, label
+pagination), HTTP errors, refused redirects, and a sentinel token that must
+never appear outside the `Authorization` header. The live test stands up scratch cities with a real
 `gc` and checks which pack supplies the publish prompts.

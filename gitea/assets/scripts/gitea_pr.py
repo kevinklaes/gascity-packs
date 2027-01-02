@@ -10,8 +10,12 @@ Subcommands:
   parse-origin  Print the API base, owner and repo derived from `origin`.
                 Reads no token and makes no request.
   open-pr       Find an open PR for head -> base, or create one, then add
-                each `--label` to it. Prints the PR as JSON with `created`
-                true or false and the `labels` it applied.
+                each `--label` to it. It needs a description in
+                `--body-file`. A PR it finds with an empty description gets
+                this one; a description that has text is never changed.
+                Prints the PR as JSON with `created` true or false,
+                `body_set` (true when it filled in an empty description) and
+                the `labels` it applied.
   pr-status     Read one PR: state (open, closed, merged), head sha and ref.
   ci-status     Read one PR's head sha and that commit's statuses, mapped to
                 pending / pass / fail per context. The newest Actions run of
@@ -29,8 +33,9 @@ server the checkout's origin names.
 
 Success prints one JSON object on stdout and exits 0. Failure prints one JSON
 line, `{"error": "<code>", "message": "<text>"}`, on stderr and exits 2.
-A labelling failure (`label_missing`, `label_failed`) comes after the PR
-exists, so its error line also carries `pr_url`, `pr_number` and `created`.
+A labelling failure (`label_missing`, `label_failed`) and a failure to fill in
+an empty description (`http_<status>`, `api_error`) come after the PR exists,
+so their error line also carries `pr_url`, `pr_number` and `created`.
 
 Configuration resolves flag, then environment, then default:
 
@@ -447,6 +452,10 @@ class GiteaClient:
             raise GiteaError("api_error", "POST pulls: expected a JSON object")
         return pr
 
+    def set_pr_body(self, owner: str, repo: str, number: int, body: str) -> None:
+        """Set the description and nothing else."""
+        self.call("PATCH", self.repo_path(owner, repo, f"/pulls/{number}"), body={"body": body})
+
     def get_pr(self, owner: str, repo: str, number: int) -> dict:
         pr = self.call("GET", self.repo_path(owner, repo, f"/pulls/{number}"))
         if not isinstance(pr, dict):
@@ -559,12 +568,23 @@ def sanitize_title(raw: str | None) -> str:
 
 
 def read_body(path: str | None) -> str:
-    if not path:
-        return ""
-    try:
-        return Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise GiteaError("body_unreadable", f"--body-file {path} cannot be read ({type(exc).__name__})") from None
+    """The PR description. A missing or blank one is refused, before the token is read."""
+    if path is None:
+        problem = "--body-file is missing"
+    elif not path:
+        problem = "--body-file is an empty path (a variable set in an earlier shell call is gone)"
+    else:
+        try:
+            body = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise GiteaError("body_unreadable", f"--body-file {path} cannot be read ({type(exc).__name__})") from None
+        if body.strip():
+            return body
+        problem = f"--body-file {path} " + ("holds only white space" if body else "is an empty file")
+    raise GiteaError(
+        "body_empty",
+        f"{problem}; write the description to a file and pass its path with --body-file, in the same shell call",
+    )
 
 
 def sanitize_labels(raw: Sequence[str] | None) -> list[str]:
@@ -583,6 +603,34 @@ def _label_names(items: Any) -> set[str]:
     if not isinstance(items, list):
         return set()
     return {item["name"] for item in items if isinstance(item, dict) and isinstance(item.get("name"), str)}
+
+
+def fill_empty_body(client: GiteaClient, origin: Origin, pr: Mapping[str, Any], created: bool, body: str) -> bool:
+    """Give a reused PR with an empty description this one; return whether it did.
+
+    A description with text is somebody's own and stays. One the server didn't
+    send, or sent as something other than a string or null, is unknown and
+    stays too.
+    """
+    if created or "body" not in pr:
+        return False
+    current = pr["body"]
+    if current is not None and (not isinstance(current, str) or current.strip()):
+        return False
+    url = pr.get("html_url") or pr.get("url")
+    number = pr.get("number")
+    try:
+        if not isinstance(number, int):
+            raise GiteaError("api_error", "the server sent no PR number")
+        client.set_pr_body(origin.owner, origin.repo, number, body)
+    except GiteaError as exc:
+        raise GiteaError(
+            exc.code,
+            f"PR #{number} ({url}) is open but its description is still empty ({exc.code}: {exc.message}); "
+            "run open-pr again",
+            {"pr_url": url, "pr_number": number, "created": created},
+        ) from None
+    return True
 
 
 def apply_labels(client: GiteaClient, origin: Origin, pr: Mapping[str, Any], created: bool, wanted: Sequence[str]) -> list[str]:
@@ -637,6 +685,7 @@ def apply_labels(client: GiteaClient, origin: Origin, pr: Mapping[str, Any], cre
 def pr_result(
     pr: Mapping[str, Any],
     created: bool,
+    body_set: bool,
     head: str,
     base: str,
     api_base: str,
@@ -648,6 +697,7 @@ def pr_result(
         "number": pr.get("number"),
         "state": pr.get("state"),
         "created": created,
+        "body_set": body_set,
         "labels": list(labels),
         "head": head,
         "base": base,
@@ -692,8 +742,9 @@ def cmd_open_pr(
     client = GiteaClient(api_base, token, opener=opener, timeout=args.timeout)
 
     pr, created = _find_or_create(client, origin, head, base, title, body)
+    body_set = fill_empty_body(client, origin, pr, created, body)
     applied = apply_labels(client, origin, pr, created, labels)
-    return pr_result(pr, created, head, base, api_base, origin, applied)
+    return pr_result(pr, created, body_set, head, base, api_base, origin, applied)
 
 
 def _find_or_create(
@@ -946,7 +997,7 @@ def build_parser() -> argparse.ArgumentParser:
     open_pr.add_argument("--head", help="head branch (default: current branch)")
     open_pr.add_argument("--base", help="base branch; pass the rig default_branch (fallback: origin/HEAD)")
     open_pr.add_argument("--title", required=True, help="PR title; whitespace is collapsed, capped at 255 chars")
-    open_pr.add_argument("--body-file", help="file holding the PR body")
+    open_pr.add_argument("--body-file", help="file holding the PR description; required, and must not be blank")
     open_pr.add_argument(
         "--label",
         action="append",

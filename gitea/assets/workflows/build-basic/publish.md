@@ -227,13 +227,9 @@ workflow root; record `gc.build.merge_status=skipped:no_pr` there instead.
 
 Create a PR only after the push succeeds and the sanitized title and body pass
 policy. Derive both from the final report: one plain-text title line, and a
-body with no secrets, no absolute home or city paths, and no bead dumps. Write
-the body to a temp file outside every worktree and remove it afterwards:
-
-```bash
-BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/gitea-pr-body.XXXXXX")
-# write the sanitized body into "$BODY_FILE"
-```
+body with no secrets, no absolute home or city paths, and no bead dumps. Step 6
+writes the body to a temp file outside every worktree, uses it and removes it;
+don't create that file here.
 
 Collect the PR's labels from the final report and the body: each release label
 on a `Label:` line (for example ``Label: `release:minor` ``, so
@@ -260,39 +256,60 @@ In bullet and unknown style, add no such section.
 
 ## 6. Open or reuse the pull request
 
+Run this whole block as one shell call. A variable set in one call may be gone
+in the next, and then the script gets an empty path instead of the body:
+
 ```bash
+BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/gitea-pr-body.XXXXXX")
+cat > "$BODY_FILE" <<'GITEA_PR_BODY_END'
+<sanitized body>
+GITEA_PR_BODY_END
 python3 "$GITEA_PR" open-pr \
   --head "$HEAD_BRANCH" \
   --base "$BASE_BRANCH" \
   --title '<sanitized title>' \
-  --body-file "$BODY_FILE" \
-  --label '<label from step 5>'   # one per label; leave the line out when step 5 found none
+  --label '<label>' \
+  --body-file "$BODY_FILE"
 STATUS=$?
 rm -f "$BODY_FILE"
+test "$STATUS" -eq 0
 ```
 
-Pass one `--label '<name>'` per label from step 5, and no `--label` when step 5
-found none. The script adds existing repo labels by name to the PR, whether it
-created or reused it.
+Pass one `--label '<name>'` line per label, and no `--label` when step 5 found
+none: remove that line then. Keep `--body-file` last, with no backslash after
+it. The script adds existing repo labels by name to the PR, whether it created
+or reused it.
 
 On success it prints one JSON object: `url`, `number`, `state`, `created`,
-`labels`, `head`, `base`, `api_base`, `owner`, `repo`, `forge`. `created=false`
-means an open PR for this head and base already existed and was reused; that is
-a success.
+`body_set`, `labels`, `head`, `base`, `api_base`, `owner`, `repo`, `forge`.
+`created=false` means an open PR for this head and base already existed and was
+reused; that is a success. `body_set=true` means the reused PR had an empty
+description and this call filled it in; a description with text is never
+changed.
+
+A `body_empty` error means the script got no description; it made no request.
+Write the body again and run the whole block again, exactly once. A second
+`body_empty` is a step 7 failure with `gc.failure_class=body_empty`.
 
 A `label_missing` or `label_failed` error comes after the PR exists: its error
 JSON also carries `pr_url`, `pr_number` and `created`. The publish still
 counts as published. Go on to step 8 with that URL and number as the PR, add
 `gc.build.publish_label_error=<code>` to the workflow root metadata, and name
 the label that wasn't applied in the close reason so an operator can add it by
-hand. Do not retry, and do not treat it as a step 7 failure. The token is read from the token file only. Never pass it on the
-command line, never export it, and never echo it.
+hand. Do not retry, and do not treat it as a step 7 failure.
+
+Any other error is a step 7 failure, even one that carries `pr_url`. That one
+means the PR is open but its description is still empty, because filling it in
+failed. The message names the PR, so `gc.failure_reason` does too.
+
+The token is read from the token file only. Never pass it on the command line,
+never export it, and never echo it.
 
 ## 7. Failure handling
 
 If any step fails (preflight, changelog, push, or a nonzero exit from the
-script other than the label errors in step 6), do not retry through another
-tool. The script prints
+script other than the label errors in step 6 and the single `body_empty` retry
+there), do not retry through another tool. The script prints
 `{"error": "<code>", "message": "<text>"}` on stderr. Leave any pushed branch
 in place so an operator can open the PR by hand, and record:
 
