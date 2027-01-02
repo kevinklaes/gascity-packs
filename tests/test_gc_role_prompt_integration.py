@@ -144,6 +144,10 @@ def write_gastown_sling_workspace(root: Path) -> PromptWorkspace:
             f"""\
             [workspace]
             provider = "opencode"
+            # The file provider keeps the whole city's beads in one store, which
+            # gives every new bead the city's prefix. It has to be the rig's too,
+            # because gc 1.6 refuses to route another prefix to an agent of the rig.
+            prefix = "gc"
 
             [providers.opencode]
             base = "builtin:opencode"
